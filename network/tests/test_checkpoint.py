@@ -1,14 +1,16 @@
-"""Specification section 8, item 14 (feature-only save/load without a predictor)
-plus checkpoint contents and inference-compatibility rules."""
+"""Acceptance item 11 (feature-only export/reload reproduces features and mappings
+without a predictor) plus checkpoint contents, legacy rejection and
+inference-compatibility rules."""
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 
 import numpy as np
 import pytest
 import torch
-from conftest import FIXTURE_SPEC, small_run_config, write_payload
+from conftest import CANDIDATE, FIXTURE_SPEC, small_run_config, write_payload
 
 import patternmash_network.prediction as prediction_module
 from patternmash_network.checkpoint import (
@@ -19,13 +21,15 @@ from patternmash_network.checkpoint import (
     model_from_checkpoint,
 )
 from patternmash_network.dataset import load_dataset
+from patternmash_network.extract import extract_features
 from patternmash_network.synthetic import SyntheticSpec, synthetic_payload
-from patternmash_network.training import run_training
+from patternmash_network.training import build_timeline, run_training
+from patternmash_network.versions import VersionBatch, plan_versions
 
 
 @pytest.fixture
 def trained(synthetic_dataset, tmp_path):
-    config = small_run_config(synthetic_dataset, epochs=1, max_steps=4)
+    config = small_run_config(synthetic_dataset, epochs=4, max_steps=4)  # one logical update per epoch
     run_training(config, tmp_path / "run", log=lambda m: None)
     return tmp_path / "run" / "checkpoint_last.pt"
 
@@ -46,16 +50,22 @@ def test_checkpoint_contents(trained, synthetic_dataset):
     assert ckpt["feature_schema"]["sha256"] == data.feature_schema_sha256
     assert ckpt["dataset_identity"]["manifest_sha256"] == data.manifest_sha256
     assert ckpt["preprocessing"]["dataset_normalization"] == "none"
-    assert ckpt["window_spec"] == {"history_T": 5, "horizon_P": 2, "stride": 1}
+    policy = ckpt["version_policy"]
+    assert policy["schedule"] == CANDIDATE.to_dict() and policy["confirmed"] is False
+    assert policy["T"] == 5 and policy["P"] == 2 and "empty_history" in policy and "partition_boundary" in policy
+    assert ckpt["execution"] == {"version_chunk_size": 64}
+    assert ckpt["training"]["eval_interval"] == 1 and ckpt["splits"]["train"]["first_target_date"] == "2024-01-01"
+    assert ckpt["version_plan_run_metadata"]["V_derived_for_training_timeline"] == 158
+    assert "window_spec" not in ckpt and "V" not in ckpt["network_config"]  # V is not a model parameter
 
 
 def test_feature_only_export_reproduces_outputs_without_predictor(trained, tmp_path, monkeypatch):
     export_path = tmp_path / "feature.pt"
     export_feature(trained, export_path)
     full = model_from_checkpoint(load_checkpoint(trained)).eval()
-    x = torch.randn(5, 1, 3, 5)
-    x_mask = torch.rand(5, 1, 3, 5) > 0.4
-    x_mask[2] = False
+    x = torch.randn(2, 3, 3, 5)
+    x_mask = torch.rand(2, 3, 3, 5) > 0.4
+    x_mask[1, 2] = False
     with torch.no_grad():
         expected = full.feature(x, x_mask)
 
@@ -72,7 +82,9 @@ def test_feature_only_export_reproduces_outputs_without_predictor(trained, tmp_p
     assert "prediction_state_dict" not in payload
     assert all(not k.startswith(("P_", "B_")) for k in payload["feature_state_dict"])
     assert info["token_order"].startswith("time-major")
-    assert "window-context" in info["semantics"].lower() or "Window-context" in info["semantics"]
+    assert info["semantics"].startswith("Version-context features")
+    assert "not information available at each token's own timestamp" in info["semantics"]
+    assert info["version_policy"]["schedule"] == CANDIDATE.to_dict() and info["prediction_P"] == 2
 
 
 def test_exports_are_never_overwritten(trained, tmp_path):
@@ -143,3 +155,78 @@ def test_checkpoint_round_trip_restores_both_subnets(trained):
     assert np.isclose(
         float(model.prediction.P_combine.detach().abs().max()), float(ckpt["prediction_state_dict"]["P_combine"].abs().max())
     )
+
+
+def test_extraction_reproduces_features_and_mappings_without_predictor(trained, synthetic_dataset, tmp_path, monkeypatch):
+    export_path = tmp_path / "feature.pt"
+    export_feature(trained, export_path)
+    full = model_from_checkpoint(load_checkpoint(trained)).eval()
+    data = load_dataset(synthetic_dataset)
+    timeline = build_timeline(data, full.config, CANDIDATE, None, torch.float32)
+    plan = timeline.plan
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the predictor must not be constructed during extraction")
+
+    monkeypatch.setattr(prediction_module.ACHGatePrediction, "__init__", forbidden)
+    manifest = extract_features(
+        export_path=export_path, dataset_path=synthetic_dataset, output_dir=tmp_path / "out", version_chunk_size=13
+    )
+    out = tmp_path / "out"
+    features = np.load(out / "features.npy", allow_pickle=False)
+    assert features.shape == (1, plan.V, 15, 6) == tuple(manifest["features_shape"])
+    np.testing.assert_array_equal(np.load(out / "version_id.npy", allow_pickle=False)[0], plan.version_ids)
+    np.testing.assert_array_equal(np.load(out / "prediction_origin.npy", allow_pickle=False)[0], plan.prediction_origin)
+    np.testing.assert_array_equal(np.load(out / "input_rows.npy", allow_pickle=False)[0], plan.input_rows)
+    np.testing.assert_array_equal(np.load(out / "input_visible.npy", allow_pickle=False)[0], plan.input_visible)
+    tensors = VersionBatch([timeline]).materialize()
+    np.testing.assert_array_equal(np.load(out / "input_mask.npy", allow_pickle=False), tensors["x_mask"].numpy())
+    with torch.no_grad():
+        expected = full.feature(tensors["x"], tensors["x_mask"]).numpy()
+    np.testing.assert_allclose(features, expected, rtol=1e-5, atol=1e-6)  # chunked float32 vs one pass
+    token_mask = np.load(out / "token_mask.npy", allow_pickle=False)
+    assert np.all(features[~token_mask] == 0)
+    empty = np.nonzero(timeline.stats.empty_history)[0]
+    assert np.all(features[0, empty] == 0.0)  # retained empty versions: exact-zero features
+    with open(out / "versions.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [int(r["version_id"]) for r in rows] == plan.version_ids.tolist()
+    assert rows[0]["cutoff_date"] == plan.cutoff_date(0).isoformat()
+    assert rows[0]["prediction_origin_date"] == plan.origin_date(0).isoformat()
+    assert manifest["version_plan"]["plan_fingerprint"] == plan.fingerprint()
+    assert manifest["version_policy"]["confirmed"] is False
+
+    first = plan.origin_date(40)
+    sub = extract_features(
+        export_path=export_path, dataset_path=synthetic_dataset, output_dir=tmp_path / "sub", first_origin_date=first,
+        layout="signal_time",
+    )
+    ids = np.load(tmp_path / "sub" / "version_id.npy", allow_pickle=False)[0]
+    assert ids[0] == 40 and ids.tolist() == list(range(40, plan.V))  # filters never renumber versions
+    st = np.load(tmp_path / "sub" / "features.npy", allow_pickle=False)
+    assert st.shape == (1, plan.V - 40, 3, 5, 6) and sub["features_axes"][3] == "slot"
+    np.testing.assert_allclose(st[0, 0], features[0, 40].reshape(5, 3, 6).transpose(1, 0, 2), rtol=1e-5, atol=1e-6)
+
+
+def test_extraction_replans_new_timelines_with_the_recorded_policy(trained, tmp_path):
+    export_path = tmp_path / "feature.pt"
+    export_feature(trained, export_path)
+    spec = dataclasses.replace(FIXTURE_SPEC, days=45, seed=3, empty_day_indices=(10, 11))
+    newer = write_payload(tmp_path / "newer", synthetic_payload(spec))
+    manifest = extract_features(export_path=export_path, dataset_path=newer, output_dir=tmp_path / "out")
+    expected = plan_versions(load_dataset(newer).dates, T=5, P=2, policy=CANDIDATE)
+    assert manifest["version_plan"]["V_derived"] == expected.V == 43  # re-derived, not the training V (158)
+    assert manifest["compatibility"]["same_dataset_generation_as_training"] is False
+
+
+@pytest.mark.parametrize("fmt, loader", [
+    ("patternmash_network.checkpoint.v1", load_checkpoint),
+    ("patternmash_network.feature_export.v1", load_feature_export),
+])
+def test_superseded_window_loader_files_are_rejected_with_an_explanation(tmp_path, fmt, loader):
+    path = tmp_path / "old.pt"
+    torch.save({"format": fmt, "window_spec": {"history_T": 5, "horizon_P": 2, "stride": 1}}, path)
+    with pytest.raises(ValueError, match="superseded") as info:
+        loader(path)
+    message = str(info.value)
+    assert "V=1" in message and "stride=1" in message and "not reinterpreted" in message and "Retrain" in message

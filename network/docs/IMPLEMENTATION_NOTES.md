@@ -1,6 +1,7 @@
 # Implementation notes
 
-This library was implemented from the self-contained Session B specification.
+This library was implemented from the self-contained Session B specification
+and repaired during the PatternMash integration (version semantics, see §3).
 The original Python sources and notebook pages were **not** available; nothing
 here claims equivalence with them. No pretrained weights exist: all parameters
 are freshly initialised from an externally set, recorded seed.
@@ -36,6 +37,11 @@ columns, learned missing tokens, partial convolutions, extra trainable layers.
 | Query masking | `torch.where(token_mask[..., None], Z, 0)` **after** `W_o` and `atte_activation`, so biases and activation offsets (e.g. `sigmoid(0)=0.5`) cannot revive unavailable tokens. |
 | Empty `[S,T]` slices | `(B,V)` is flattened; slices with ≥1 valid key are packed with `index_select`, attended, and restored with out-of-place `index_copy` into a zero tensor — autograd flows to active slices; empty slices are exact finite zeros. No reliance on all-masked softmax, `NaN*0` or global `nan_to_num`; no trainable parameters for this. When every slice is active the packing step is skipped (identical computation). |
 
+The reshape of `(B, V)` into one leading axis is vectorisation only: every
+operation is per `(b, v)` item (grouped convolution over time, attention within a
+slice, element-wise activations), which `test_vectorized_execution_matches_explicit_per_pair_execution`
+checks against explicit per-pair execution, including gradients and perturbation isolation.
+
 ### 1.3 Prediction Subnet — DECLARED RECONSTRUCTION
 
 No later prediction implementation was supplied. `prediction.py` implements the
@@ -55,8 +61,8 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
   stage 1, before the channel combination) and the initialisation policy
   `P_channel, B_channel ~ U[±1/sqrt(T)]`, `P_combine, B_combine ~ U[±1/sqrt(C)]`.
 * Predictor biases may yield nonzero predictions for zero features; this is
-  preserved. Empty-history *training* windows are skipped instead of forcing
-  predictions to zero.
+  preserved. Empty-history versions are retained but excluded from training and
+  evaluation instead of forcing their predictions to zero (accepted policy).
 
 ## 2. Decisions taken where the specification left room
 
@@ -66,15 +72,16 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
   arguments); the subnets require `feature == net.feature` /
   `prediction == net.prediction` and raise `ValueError` otherwise.
 * Integers: any `numbers.Integral` except `bool`/numpy bool, and `> 0`.
-* Activation whitelist: `identity, relu, gelu(approximate), silu,
-  leaky_relu(negative_slope), tanh, sigmoid, elu(alpha), softplus(beta,
-  threshold)`. Standard torch modules/functions passed in Python are mapped to
-  their registry equivalents so they serialise; other parameter-free
-  shape-preserving callables are allowed in memory but refuse to serialise;
-  activations with trainable parameters are rejected (they would add layers).
+* Activations are restricted to the named, parameter-free, element-wise registry
+  `identity, relu, gelu(approximate), silu, leaky_relu(negative_slope), tanh,
+  sigmoid, elu(alpha), softplus(beta, threshold)`. The equivalent standard torch
+  modules/functions are mapped to their registry entries; **every other callable
+  is rejected**, because an arbitrary callable could couple batch or version
+  items, carry state or add parameters (`test_custom_callables_are_rejected`,
+  `test_registry_activations_never_couple_batch_or_version_items`).
 * No default activation exists. Output-range incompatibilities (e.g. `sigmoid`
-  vs targets outside (0, 1)) are **reported** in training/evaluation/validation
-  output; nothing is changed or clipped.
+  vs targets outside (0, 1)) are **reported** as counts in training, evaluation
+  and validation output; nothing is changed or clipped.
 * Inputs must already have the module's dtype/device (clear `TypeError`/
   `ValueError` instead of silent conversion).
 
@@ -95,8 +102,25 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
   generations only).
 * Arrays are loaded with `allow_pickle=False`, converted to native-endian
   contiguous float64/bool and marked read-only.
+* float64 storage is converted once at runtime to the model dtype
+  (`to_model_tensors`); an observed value made non-finite by the conversion
+  (e.g. > 3.4e38 in float32) raises.
 
-**Identity recorded in checkpoints**
+**Versions and partitions** (`versions.py`, `splits.py`; full definition in
+[`VERSIONS.md`](VERSIONS.md))
+* One planner (`plan_versions`) derives every version from the calendar and the
+  four explicit scheduling choices; `verify_plan` re-checks every plan from
+  calendar ordinals; tensors are built per version from the plan
+  (`M_X = valid ∧ visible ∧ observed`, `M_Y` separately) and never broadcast.
+* Partitions are inclusive *target-date* ranges, chronological and disjoint
+  (`assign_partitions`). A version belongs to a partition only when all its valid
+  target dates lie inside it; crossing blocks and versions outside every range
+  are counted and excluded.
+* Empty-history versions keep their IDs and are reported but are not eligible.
+  Versions without an observed target simply contribute no scored entries.
+  The canonical arrays are never altered.
+
+**Identity recorded in checkpoints and exports**
 * Dataset fingerprint: SHA-256 of `manifest.json` (which itself hashes the five
   payloads), plus shape, date span, normalisation and path.
 * Feature schema: ordered list of the seven contract columns per signal
@@ -105,58 +129,83 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
   (e.g. data-dependent counts) are excluded so new data does not change it.
 * Preprocessing mode: `{dataset_normalization: <manifest value>, network_transform: "none",
   missing_values: "zero-filled storage + Boolean mask"}`.
+* Version policy (`T`, `P`, the four scheduling choices, `confirmed: false`),
+  the training timeline's plan fingerprint and derived V (run metadata only),
+  execution, training and split configuration, output-range report, metrics
+  history and token order.
 * Inference (evaluate/extract) requires identical ordered feature identifiers,
   identical schema hash and identical preprocessing; matching S alone is not
   enough. A different date span or manifest hash is allowed and reported as the
-  new fingerprint.
-
-**Windows and splits** (`windows.py`)
-* Origin `o` = first target day; history `X[o-T:o].T`, targets `X[o:o+P].T`;
-  only complete histories/target blocks; origins `T, T+stride, ...` (anchored at
-  T). `P=1` is the next calendar day; empty days are kept.
-* Partitions are inclusive *target-date* ranges, chronological and disjoint. A
-  window belongs to a partition only if all target dates are inside it; blocks
-  overlapping a partition without being contained are counted as
-  boundary-crossing and excluded; windows outside every range are counted.
-* Windows with no observed history or no observed target are skipped and
-  counted in **every** partition (same eligibility rule for training and
-  evaluation); the canonical arrays are never altered.
-* Extraction origins run over `[T, D]` (history only; `o = D` uses the final T
-  days); empty histories are kept (flagged) unless `--skip-empty-histories`.
-* float64 storage is converted once at runtime to the model dtype; any observed
-  value made non-finite by the conversion (e.g. > 3.4e38 in float32) raises.
+  new fingerprint; versions are then re-planned with the recorded policy.
+* Formats `checkpoint.v2` / `feature_export.v2`. The `v1` files of the superseded
+  window loader are rejected with an explanation (they fixed `V = 1` and used a
+  window stride) instead of being reinterpreted; retraining is required.
+* Files contain plain Python containers and tensors only, are written atomically
+  and are loaded with `torch.load(weights_only=True)`.
 
 **Training and evaluation** (`training.py`)
-* Loss: `valid = y_mask.bool(); error = y_hat[valid] - y[valid]; error.square().mean()`.
-  Predictions (all) and observed targets are checked for finiteness.
-* A batch with no observed target returns before the forward pass: no
-  `zero_grad`, no backward, no `optimizer.step()` (so no decoupled weight decay).
+* Training validity `valid = M_Y ∧ version eligible ∧ target slot in the training
+  partition`; entries are selected before errors are computed;
+  `loss = Σ(y_hat − y)²[valid] / count(valid)`. Selected predictions and targets
+  are checked for finiteness.
+* One logical update per epoch covers every training-eligible version: the
+  global scorable count is computed first; with no scorable target the update
+  returns before any `zero_grad`, backward or `optimizer.step()` (so no decoupled
+  weight decay). Otherwise gradients are cleared once, each execution chunk of
+  `execution.version_chunk_size` pairs backpropagates its squared-error sum
+  divided by the **global** count, gradients are clipped once after
+  accumulation (`grad_clip_norm`), and exactly one optimizer step is taken.
+  Chunking therefore changes memory only
+  (`test_chunked_and_unchunked_updates_agree_with_unequal_valid_counts`).
+* Execution packs `(b, v)` pairs as `[1, n, S, T]`; pairs without scorable targets
+  are not executed for training because they would contribute exactly zero.
 * Seeding: `torch.manual_seed(seed)` immediately before model construction
-  (feature subnet first, then predictor) and a `torch.Generator` seeded with the
-  same value for shuffling; `deterministic: true` enables
-  `torch.use_deterministic_algorithms(True, warn_only=True)`. The seed is stored
-  in checkpoints and exports.
-* Each epoch: evaluation of train/validation aggregates, `checkpoint_last.pt`,
-  and `checkpoint_best.pt` when the validation aggregate MSE improves. An
-  epoch-0 evaluation records the initialisation baseline.
+  (feature subnet first, then predictor); `deterministic: true` enables
+  `torch.use_deterministic_algorithms(True, warn_only=True)`. There is no
+  shuffling. The seed is stored in checkpoints and exports.
+* Every `eval_interval` epochs (and at the final epoch): train/validation
+  aggregates, `checkpoint_last.pt`, and `checkpoint_best.pt` when the validation
+  aggregate MSE improves. An epoch-0 evaluation records the initialisation
+  baseline.
 * Metrics: float64 per-signal squared/absolute error sums and observed counts,
-  per horizon position too; aggregates are total SSE ÷ total observed targets.
-* Checkpoints contain plain Python containers and tensors only and are loaded
-  with `torch.load(weights_only=True)`.
+  per prediction position too, accumulated across chunks; aggregates are total
+  SSE ÷ total scored targets (never a mean of chunk means).
 
-## 3. Semantics of extracted features
+## 3. Integration repair: from windows to logical versions
 
-The centred convolution and unrestricted attention operate over the whole
-history window, so an earlier token may depend on later measurements inside the
-same window (but never on anything at or after the forecast origin). Extracted
-latent vectors are therefore labelled **window-context features**: they are not
-information available at each token's own timestamp, and they are not corrected
-clinical values. Original measurements are never modified.
+The network branch originally fed one sliding history window per batch item
+(origins `T, T+stride, …`, history `X[o-T:o]`, `V = 1` fixed, windows treated as
+batch items). That interpretation of `V` was incorrect: `V` is the number of
+logical observation versions generated from the timeline and the prediction
+schedule. The integration replaced `windows.py` with the version planner and a
+`[B, V]` data layer, made `V` a derived quantity with no configuration key or
+stride, introduced execution chunking as a memory-only setting, rewrote training
+as one logical update with global-count normalisation, moved run configurations,
+checkpoints and exports to v2 (rejecting v1 clearly), and made extraction write
+`[B, V, N, C]` features with version identities and slot mappings.
 
-## 4. Known limitations
+The exact scheduling rule could not be recovered and remains **unconfirmed**
+(`VERSIONS.md` §5); its four choices are explicit configuration without defaults.
 
+## 4. Semantics of extracted features
+
+The centred convolution and unrestricted attention operate over a version's
+whole context, so an earlier token may depend on later measurements inside the
+same version's visible context — but never on anything after that version's
+cutoff (invisible and padded slots are masked). Extracted latent vectors are
+therefore labelled **version-context features**: they are not information
+available at each token's own timestamp, and they are not corrected clinical
+values. Original measurements are never modified.
+
+## 5. Known limitations
+
+* The version-scheduling rule is unconfirmed; results computed with a candidate
+  depend on that choice (every output records `confirmed: false`).
 * Raw-scale MSE is scale-dependent across signals with very different units;
   normalisation is deliberately deferred by the dataset contract.
-* Attention memory grows with `(T*S)^2` when SDPA uses PyTorch's math backend
-  (always the case on CPU when `d_k != d_v`); see `docs/CONFORMANCE.md` for
-  measurements. The architecture is never altered to fit a resource budget.
+* Attention runs over `N = T*S` tokens per version. When SDPA uses PyTorch's
+  math backend (on CPU whenever `d_k != d_v`) memory grows with `N²`; with
+  `d_k == d_v` the CPU flash kernel keeps it linear. See `CONFORMANCE.md` §4.
+  The architecture is never altered to fit a resource budget.
+* The CLI trains on one timeline (`B = 1`); `VersionBatch` and the model support
+  `B > 1`, which the tests exercise.

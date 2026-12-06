@@ -1,11 +1,14 @@
 """Independent NumPy reference calculations (float64).
 
 These deliberately avoid the production torch forward path: explicit loops for
-the convolution and predictor, per-head matrix algebra for attention.
+the convolution and predictor, per-head matrix algebra for attention, and a
+calendar-day enumeration (dates and dictionary lookups, no row arithmetic) for
+the candidate version schedules.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 
 import numpy as np
@@ -127,3 +130,33 @@ def predictor(z, p_channel, b_channel, p_combine, b_combine, signal, act1, act2)
                     u = activation(act1, u)
                     y[b, v, s, p] = float(activation(act2, np.array(u @ p_combine + b_combine[s, p])))
     return y
+
+
+def reference_plan(dates, T, P, schedule):  # noqa: N803
+    """Enumerate versions of the documented candidate rules in calendar terms.
+
+    ``schedule`` is the plain mapping of the four choices. Every calendar day of
+    the timeline is a potential first predicted day; it starts a version when it
+    satisfies the first-origin, step and final-interval predicates. Returns one
+    dict per version with the origin and cutoff dates, the T input slots as
+    ``(date, row or None, visible)`` and the P target slots as ``(date, row or None)``.
+    """
+    index = {day: i for i, day in enumerate(dates)}
+    first_date, last_date = dates[0], dates[-1]
+    first_offset = {"day_0": 0, "day_1": 1, "day_P": P}[schedule["first_prediction_origin"]]
+    step = {"daily": 1, "P_days": P}[schedule["origin_step"]]
+    versions = []
+    for day in dates:
+        offset = (day - first_date).days
+        if offset < first_offset or (offset - first_offset) % step != 0:
+            continue
+        interval = [day + dt.timedelta(days=p) for p in range(P)]
+        if schedule["incomplete_final_interval"] == "drop" and interval[-1] > last_date:
+            continue
+        cutoff = day - dt.timedelta(days=1)
+        end = cutoff if schedule["context_placement"] == "ending_at_cutoff" else interval[-1]
+        slots = [end - dt.timedelta(days=T - 1 - t) for t in range(T)]
+        inputs = [(d, index.get(d), d in index and d <= cutoff) for d in slots]
+        targets = [(d, index.get(d)) for d in interval]
+        versions.append({"origin": day, "cutoff": cutoff, "inputs": inputs, "targets": targets})
+    return versions

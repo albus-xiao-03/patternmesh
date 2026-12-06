@@ -1,21 +1,26 @@
-# patternmash_network — Session B network library
+# patternmash_network — PatternMash network library
 
 Jointly trains a **Feature Reveal Subnet** (`ACHGateFeature`) and a **Prediction
 Subnet** (`ACHGatePrediction`) by predictive self-supervision on
 `patternmash.dataset.v1` generations, then supports **feature-only** export and
 extraction (only `ACHGateFeature` is constructed).
 
-* Self-contained: imports only `torch` and `numpy` (plus `pytest` for tests).
-  Nothing is imported from the unavailable original projects.
-* Read-only consumer of Session A's dataset contract; never writes to, reorders,
-  normalises or regenerates canonical data.
-* Raw values throughout (normalisation is deferred by the contract): no hidden
-  scaler, log transform, clipping or imputation.
+* Inputs are **logical forecast versions** of each canonical timeline:
+  `X, M_X: [B,V,S,T]`, `Y, M_Y: [B,V,S,P]`, `Z: [B,V,N,C]`, `Y_hat: [B,V,S,P]`.
+  `V` is derived by one authoritative planner from the timeline and the
+  prediction schedule — it is not configured. See [`docs/VERSIONS.md`](docs/VERSIONS.md).
+* **Scheduling status: UNCONFIRMED.** The exact version-scheduling rule could not
+  be recovered; the four open choices are explicit, mandatory configuration
+  fields with no defaults, and every output records `confirmed: false`
+  (`docs/VERSIONS.md` §5).
+* Read-only consumer of the dataset contract; never writes to, reorders,
+  normalises or regenerates canonical data. Raw values throughout (normalisation
+  is deferred by the contract): no hidden scaler, log transform, clipping or
+  imputation. Imports only `torch` and `numpy` (plus `pytest` for tests).
 
 See [`docs/IMPLEMENTATION_NOTES.md`](docs/IMPLEMENTATION_NOTES.md) for what was
-transcribed, adapted and reconstructed, and
-[`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) for the parameter/shape conformance
-report, test results, resource measurements and integration status.
+transcribed, adapted and reconstructed, and [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md)
+for the conformance report, test mapping, resource measurements and real-data status.
 
 ## Layout
 
@@ -23,24 +28,26 @@ report, test results, resource measurements and integration status.
 network/
   patternmash_network/   package (python -m patternmash_network ...)
     config.py            FeatureConfig / PredictionConfig / NetworkConfig (keyword-only)
-    activations.py       whitelisted named activations (no expression evaluation)
+    activations.py       named, parameter-free, element-wise activations (no expression evaluation)
     feature.py           ACHGateFeature   [B,V,S,T] -> [B,V,N,C]
     prediction.py        ACHGatePrediction [B,V,N,C] -> [B,V,S,P]  (declared reconstruction)
     model.py             PatternMashNetwork (feature -> predictor) for joint training
     layout.py            token order n = t*S + s and the inverse [B,V,S,T,C] view
     dataset.py           read-only patternmash.dataset.v1 reader + validation
-    windows.py           forecast windows, chronological target-date partitions
-    training.py          masked objective, train/evaluate/dry-run orchestration
+    versions.py          authoritative version planner, per-version tensors, [B,V] batches
+    splits.py            chronological target-date partitions
+    training.py          masked objective, chunked logical updates, evaluation, dry run
     checkpoint.py        checkpoints, feature-only exports, compatibility checks
-    extract.py           feature-only extraction
+    extract.py           feature-only extraction over the version plan
     synthetic.py         EXPLICITLY SYNTHETIC contract-compliant fixtures
-    runconfig.py         explicit JSON/TOML run configuration
+    runconfig.py         explicit JSON/TOML run configuration (run_config.v2)
     resources.py         parameter counts, attention cost estimates
     cli.py               command-line interface
   configs/
     synthetic_example.json   section-6 fixture (synthetic; test values, not defaults)
-    real_data_dry_run.json   bounded real-data compatibility dry run (S inferred)
-  tests/                 independent conformance tests (NumPy references)
+    real_data_dry_run.json   real-data plan inspection and bounded dry run (T = 90, S inferred)
+  docs/                  VERSIONS.md, IMPLEMENTATION_NOTES.md, CONFORMANCE.md
+  tests/                 independent conformance tests (NumPy / calendar references)
   tools/mutation_check.py  confirms the tests fail for plausible implementation errors
   runs/                  local outputs (gitignored; may hold patient-derived artifacts)
 ```
@@ -51,42 +58,51 @@ network/
 cd network
 uv venv .venv --python 3.14
 uv pip install --python .venv/bin/python -r requirements.lock.txt   # exact tested versions
-# or the direct requirements:  uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-Everything runs from `network/` without installing the package
-(`uv pip install --python .venv/bin/python -e .` is optional). The shared root
+Everything runs from `network/` without installing the package. The shared root
 `.gitignore`, lockfiles and `.venv` are not touched.
 
 > Sandbox note: on linux/aarch64 the only PyPI wheels for Python 3.14 are CUDA
-> builds (`torch 2.15.0+cu132`, ~4 GB with dependencies); the CPU-only index is
-> blocked by the sandbox firewall. The library runs on CPU with that build.
+> builds (`torch 2.15.0+cu132`); the library runs on CPU with that build.
 
 ## Commands
 
 All commands: `.venv/bin/python -m patternmash_network <command> [arguments]`.
-Errors (contract violations, incompatible schemas, existing outputs) exit with
-status 2 and a one-line message; `--debug` shows tracebacks.
+Errors (contract violations, incompatible schemas, superseded formats, existing
+outputs) exit with status 2 and a one-line message; `--debug` shows tracebacks.
+Terminal output never prints observation values; `--counts-only` also omits dates.
 
-### `validate-data` — read-only contract validation (+ windows, cost, dry run)
+### `validate-data` — read-only contract validation (+ version plan, cost, dry run)
 
 ```bash
 .venv/bin/python -m patternmash_network validate-data --dataset DIR \
-    [--config RUN.json] [--dry-run] [--max-batches 2] [--batch-size B] \
-    [--device cpu] [--backward-check] [--report NEW.json]
+    [--config RUN.json] [--dry-run] [--max-versions 4] [--version-chunk-size K] \
+    [--device cpu] [--backward-check] [--counts-only] [--report NEW.json]
 ```
 
-* `--dataset` a **published** generation directory (manifest present, not a
-  staging/hidden directory). All five payload hashes, dtypes, shapes, finite /
-  zero-filled values, consecutive dates, unique ordered feature identifiers and
-  provenance coverage are checked before use.
-* `--config` adds usable window/target counts per partition, the output-range
-  report and the attention cost for that configuration (`model.signal` may be
-  `"infer"`).
-* `--dry-run` runs a bounded forward pass (`--max-batches` × batch size windows,
-  evenly spaced over the usable windows) with seeded random weights — no
-  optimizer, no training. `--backward-check` additionally computes gradients
-  (still no optimizer step).
+* `--dataset` a **published** generation (all payload hashes, dtypes, shapes,
+  finite zero-filled values, consecutive dates, ordered unique feature
+  identifiers and provenance coverage are checked).
+* `--config` adds the derived version plan (V, cutoffs, padding, empty-history
+  versions, per-partition eligible versions and observed targets), the number of
+  pairs per logical training update, the output-range report and the attention cost.
+* `--dry-run` executes `--max-versions` evenly spaced eligible versions of the
+  **full, uncapped** plan with seeded random weights (no optimizer, no training);
+  `--backward-check` also computes gradients.
+
+### `inspect-versions` — the derived version plan (read-only)
+
+```bash
+.venv/bin/python -m patternmash_network inspect-versions --dataset DIR --config RUN.json \
+    [--show N] [--csv NEW.csv] [--compare-candidates] [--counts-only] [--report NEW.json]
+```
+
+Prints V, origin/cutoff date ranges, padding, visible-slot counts, empty-history
+versions and per-partition eligible versions/targets. `--show` prints the first
+and last N versions, `--csv` writes one row per version (dates and counts, never
+values), `--compare-candidates` tabulates V and scorable counts under all 24
+candidates of the unconfirmed scheduling rule.
 
 ### `smoke-test` — EXPLICITLY SYNTHETIC end-to-end check
 
@@ -95,11 +111,10 @@ status 2 and a one-line message; `--debug` shows tracebacks.
     [--workdir NEW_DIR] [--keep] [--report NEW.json]
 ```
 
-Writes a synthetic generation (staging → manifest last → atomic rename), checks
-parameter counts/shapes (160 + 108 = 268 for the fixture), runs the bounded
-optimisation in the config, exports the feature subnet, reloads it without a
-predictor, extracts features and evaluates the later test partition. It verifies
-**wiring and trainability only**, not real-data generalisation.
+Synthetic generation → parameter counts/shapes (160 + 108 = 268) → derived plan →
+B=2 forward with different `V_b` → bounded training → feature-only export reload →
+`[1,V,N,C]` extraction → test-partition evaluation. Verifies **wiring and
+trainability only**.
 
 ### `train` — joint training from an explicit configuration
 
@@ -108,10 +123,11 @@ predictor, extracts features and evaluates the later test partition. It verifies
     [--dataset DIR] [--resume NEW_DIR/checkpoint_last.pt]
 ```
 
-Writes `run_config.resolved.json`, `window_report.json`, `metrics.jsonl`,
-`checkpoint_last.pt` (every epoch), `checkpoint_best.pt` (best validation
-aggregate MSE) and `summary.json`. Output directories are never overwritten;
-`--resume` continues in the same directory from its checkpoint.
+One logical optimizer update per epoch over every training-eligible version
+(executed in `execution.version_chunk_size` chunks). Writes
+`run_config.resolved.json`, `version_plan.json`, `versions.csv`, `metrics.jsonl`,
+`checkpoint_last.pt`, `checkpoint_best.pt` (best validation MSE) and
+`summary.json`. Output directories are never overwritten.
 
 ### `evaluate` — per-signal and aggregate raw-scale errors
 
@@ -119,96 +135,87 @@ aggregate MSE) and `summary.json`. Output directories are never overwritten;
 .venv/bin/python -m patternmash_network evaluate --checkpoint CKPT.pt \
     [--dataset DIR] [--partition train|validation|test ...] \
     [--first-target-date YYYY-MM-DD --last-target-date YYYY-MM-DD] \
-    [--batch-size 64] [--device cpu] [--report NEW.json]
+    [--version-chunk-size K] [--device cpu] [--counts-only] [--report NEW.json]
 ```
 
-Default dataset: the checkpoint's training generation. A newer generation is
-accepted when its ordered feature schema and preprocessing match; its fingerprint
-is reported. Aggregates are total squared error ÷ total observed targets across
-batches (never an average of batch means).
+Rolling-origin evaluation with fixed weights: every eligible version of a
+partition predicts its own interval from the observations visible at its
+cutoff. Aggregates are total SSE ÷ total scored targets.
 
-### `export-feature` — feature-only export
+### `export-feature` and `extract` — feature-only
 
 ```bash
 .venv/bin/python -m patternmash_network export-feature --checkpoint CKPT.pt --output NEW.pt
-```
-
-Contains the `ACHGateFeature` state, its configuration (activation names and
-arguments), harmless shared network configuration, ordered feature schema,
-preprocessing mode, model dtype, seed and the source checkpoint/dataset identity.
-
-### `extract` — window-context features with `ACHGateFeature` only
-
-```bash
 .venv/bin/python -m patternmash_network extract --export EXPORT.pt --dataset DIR --output-dir NEW_DIR \
-    [--stride 1] [--batch-size 16] [--layout tokens|signal_time] \
-    [--first-origin-date YYYY-MM-DD] [--last-origin-date YYYY-MM-DD] \
-    [--skip-empty-histories] [--device cpu]
+    [--version-chunk-size K] [--layout tokens|signal_time] \
+    [--first-origin-date YYYY-MM-DD] [--last-origin-date YYYY-MM-DD] [--device cpu]
 ```
 
-Outputs (staged, then atomically renamed): `features.npy` (`[W,1,N,C]`, or
-`[W,1,S,T,C]` with `--layout signal_time`), `history_mask.npy` (`[W,1,S,T]`),
-`token_mask.npy` (`[W,1,N]`), `windows.csv` (origin index/date, history span,
-empty flag), `signals.csv` (ordered signal mapping), `tokens.csv`
-(`n -> (t, s, feature_id)`), and `extraction_manifest.json` (export and dataset
-fingerprints, compatibility result, semantics, SHA-256 of every output).
-Origins run up to `o = D` (history = the final T days); no targets are needed.
+The export holds the `ACHGateFeature` state and configuration, the ordered feature
+schema, preprocessing mode and the version-generation policy. Extraction
+re-plans versions on the given generation with that policy and writes (staged,
+then atomically renamed) `features.npy` `[1,V,N,C]` (or `[1,V,S,T,C]`),
+`input_mask.npy`, `token_mask.npy`, `version_id.npy`, `prediction_origin.npy`,
+`input_rows.npy`, `input_visible.npy`, `versions.csv`, `signals.csv`, `tokens.csv`
+and `extraction_manifest.json`. These are **version-context features**, not
+values available at each token's own timestamp and not corrected clinical values.
 
 ### Helpers
 
 ```bash
 .venv/bin/python -m patternmash_network resources --config RUN.json [--dataset DIR | --signal S] \
-    [--batch-size B] [--history-values 7 14 30] [--report NEW.json]
-.venv/bin/python -m patternmash_network synthetic-data --output NEW_DIR [--config RUN.json] \
-    [--days 160 --signals 3 --seed 7 --observe-probability 0.75 --start-date 2024-01-01]
+    [--pairs K] [--history-values 7 14 30 60 90] [--report NEW.json]
+.venv/bin/python -m patternmash_network synthetic-data --output NEW_DIR [--config RUN.json]
 ```
 
-### Typical synthetic workflow
+### Typical workflow (from the repository root and `network/`)
 
 ```bash
+# 1. prepare data (writes outputs/datasets/dataset-v1-<hash> and LATEST)
+python baseline/reorganize.py --data-dir data --datasets-dir outputs/datasets
+GEN="$PWD/outputs/datasets/$(cat outputs/datasets/LATEST)"
+cd network
+OUT="runs/real_data/$(basename "$GEN")"   # reports are never overwritten: use new paths
+# 2. validate and inspect versions (read-only; counts only on the terminal)
+.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json --counts-only
+.venv/bin/python -m patternmash_network inspect-versions --dataset "$GEN" --config configs/real_data_dry_run.json \
+    --counts-only --compare-candidates --csv "$OUT/versions.csv"
+# 3. bounded dry run at T = 90 (no training)
+.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json \
+    --counts-only --dry-run --max-versions 3 --version-chunk-size 1 --backward-check --report "$OUT/dry_run_T90.json"
+# 4. bounded synthetic training, export and extraction
 .venv/bin/python -m patternmash_network synthetic-data --config configs/synthetic_example.json --output runs/synthetic_dataset
 .venv/bin/python -m patternmash_network train --config configs/synthetic_example.json --output-dir runs/synthetic_run
-.venv/bin/python -m patternmash_network evaluate --checkpoint runs/synthetic_run/checkpoint_best.pt --partition test
 .venv/bin/python -m patternmash_network export-feature --checkpoint runs/synthetic_run/checkpoint_best.pt --output runs/synthetic_feature.pt
 .venv/bin/python -m patternmash_network extract --export runs/synthetic_feature.pt --dataset runs/synthetic_dataset --output-dir runs/synthetic_features
 ```
 
-### Real-data integration (read-only validation + bounded dry run)
-
-```bash
-REPO=/path/to/patternmesh            # the shared checkout that holds Session A's outputs/
-GEN="$REPO/outputs/datasets/$(cat "$REPO/outputs/datasets/LATEST")"
-.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" \
-    --config configs/real_data_dry_run.json --dry-run --max-batches 2 \
-    --report "runs/real_data_validation_$(basename "$GEN").json"
-```
-
 Reports derived from patient data stay under `runs/` (gitignored).
 
-## Run configuration (`patternmash_network.run_config.v1`)
+## Run configuration (`patternmash_network.run_config.v2`)
 
 Every run parameter is explicit — missing keys are errors, not defaults:
 
 | Section | Keys |
 |---|---|
 | `dataset` | `path` (relative to the config file; `null` ⇒ pass `--dataset`) |
-| `model` | `signal` (int, or `"infer"` from `features.csv`; an int is validated), `d_model` (= T), `feature{k,f,conv_activation,d_k,d_v,h,atte_activation}`, `prediction{d_p,fc_channel_activation,fc_combine_activation}` |
-| `windows` | `stride` (T = `d_model`, P = `d_p`) |
+| `model` | `signal` (int or `"infer"`), `d_model` (= T), `feature{k,f,conv_activation,d_k,d_v,h,atte_activation}`, `prediction{d_p,fc_channel_activation,fc_combine_activation}` |
+| `versions` | `schedule{first_prediction_origin, origin_step, context_placement, incomplete_final_interval}` (all mandatory), `acknowledge_unconfirmed_schedule` (must be `true` while the rule is unconfirmed). There is no V, stride or count key. |
 | `splits` | `train`, `validation`, `test`: `{first_target_date,last_target_date}` or `null`; chronological and disjoint |
-| `training` | `epochs`, `batch_size`, `eval_batch_size`, `shuffle`, `max_steps`, `grad_clip_norm`, `optimizer{name: adamw\|adam\|sgd, lr, weight_decay, betas, eps \| momentum}` |
+| `training` | `epochs` (one logical update each), `max_steps`, `eval_interval`, `grad_clip_norm`, `optimizer{name: adamw\|adam\|sgd, lr, weight_decay, betas, eps \| momentum}` |
+| `execution` | `version_chunk_size` (pairs per execution chunk; memory only; `null` = whole update) |
 | `runtime` | `device`, `dtype` (`float32`\|`float64`), `seed`, `deterministic` |
 | `synthetic_data` | optional, for synthetic runs only |
 
-Activations are names (`identity`, `relu`, `gelu`, `silu`, `leaky_relu`, `tanh`,
-`sigmoid`, `elu`, `softplus`) or `{"name": ..., "args": {...}}` (e.g.
-`{"name": "leaky_relu", "args": {"negative_slope": 0.1}}`). Names are resolved
-through a fixed whitelist; nothing is evaluated. If the output activation cannot
-reach observed target values (e.g. `sigmoid` with targets > 1), training and
-evaluation **report** the incompatibility; nothing is changed or clipped.
+`run_config.v1` files (window stride, batch sizes) and `checkpoint/feature_export.v1`
+files (superseded V=1 window loader) are rejected with an explanation.
+Activations are registry names (`identity`, `relu`, `gelu`, `silu`, `leaky_relu`,
+`tanh`, `sigmoid`, `elu`, `softplus`) or `{"name": ..., "args": {...}}`; custom
+callables are rejected because they could couple batch/version items.
 
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q             # 156 tests, a few seconds on CPU
-.venv/bin/python tools/mutation_check.py  # 17 deliberate defects must each fail the suite
+.venv/bin/python -m pytest -q             # 566 tests, a few seconds on CPU
+.venv/bin/python tools/mutation_check.py  # 29 deliberate defects must each fail the suite
 ```

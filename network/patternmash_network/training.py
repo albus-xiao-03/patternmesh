@@ -1,23 +1,30 @@
-"""Joint training objective, evaluation metrics and run orchestration.
+"""Joint training objective, chunked logical updates, evaluation and run orchestration.
 
-Only *observed future targets* enter the loss::
+One *logical optimizer update* covers every real ``(b, v)`` pair of a batch of
+timelines. Only scorable targets enter the loss::
 
-    valid = y_mask.bool()
-    error = y_hat[valid] - y[valid]
-    loss  = error.square().mean()
+    valid = M_Y & version_is_eligible & target_slot_in_partition
+    loss  = sum((Y_hat[valid] - Y[valid]) ** 2) / count(valid)
 
-Boolean selection happens before any arithmetic on targets, so missing target
-storage (even NaN) contributes neither loss nor gradient. A batch without any
-observed target skips the optimizer step entirely (no weight-decay update).
+``valid`` entries are selected before any arithmetic on targets, so missing
+target storage contributes neither loss nor gradient. An update with no
+scorable target skips zero_grad, backward and the optimizer step entirely, so
+not even decoupled weight decay touches the parameters.
 
-Values are raw (normalisation is deferred by the dataset contract): no hidden
-scaler, reference-range transform, logarithm, clipping or imputation is applied.
-Raw-scale MSE is scale-dependent; a successful run demonstrates wiring and
-trainability, not biomedical usefulness.
+``version_chunk_size`` only bounds execution memory. A chunked update counts
+all scorable targets first, clears gradients once, backpropagates each chunk's
+squared-error SUM divided by that global count, clips after accumulation and
+takes exactly one optimizer step - identical to the unchunked update.
+
+Values are raw (normalisation is deferred by the dataset contract). Raw-scale
+MSE is scale-dependent: a successful run shows wiring and trainability, not
+biomedical usefulness.
 """
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import platform
@@ -32,7 +39,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 from ._version import __version__
 from .activations import output_range_compatibility
@@ -49,23 +55,24 @@ from .checkpoint import (
 from .config import NetworkConfig
 from .dataset import PreparedDataset, load_dataset
 from .model import PatternMashNetwork
-from .resources import (
-    attention_cost,
-    count_trainable_parameters,
-    expected_parameter_counts,
-)
+from .resources import attention_cost, count_trainable_parameters, expected_parameter_counts
 from .runconfig import RunConfig, resolve_device
-from .windows import (
-    DateRange,
-    ForecastWindowDataset,
-    SplitSpec,
-    plan_windows,
+from .splits import DateRange, SplitSpec
+from .versions import (
+    SchedulePolicy,
+    VersionBatch,
+    VersionedTimeline,
+    assign_partitions,
+    plan_summary,
+    plan_versions,
     to_model_tensors,
+    version_rows,
 )
 
 __all__ = [
     "EvaluationResult",
-    "StepResult",
+    "UpdateResult",
+    "build_timeline",
     "evaluate",
     "evaluate_checkpoint",
     "forward_dry_run",
@@ -73,63 +80,84 @@ __all__ = [
     "peak_rss_bytes",
     "run_training",
     "seed_everything",
-    "train_step",
+    "train_update",
 ]
 
 
 # --------------------------------------------------------------------------- objective
-def masked_mse(y_hat: torch.Tensor, y: torch.Tensor, y_mask: torch.Tensor) -> tuple[torch.Tensor | None, int]:
-    """Mean squared error over observed targets only; ``(None, 0)`` when none are observed."""
-    if y_hat.shape != y.shape or y.shape != y_mask.shape:
-        raise ValueError(f"y_hat {tuple(y_hat.shape)}, y {tuple(y.shape)} and y_mask {tuple(y_mask.shape)} must match")
-    valid = y_mask.bool()
+def masked_mse(y_hat: torch.Tensor, y: torch.Tensor, valid: torch.Tensor) -> tuple[torch.Tensor | None, int]:
+    """Mean squared error over ``valid`` entries only; ``(None, 0)`` when there are none."""
+    if y_hat.shape != y.shape or y.shape != valid.shape:
+        raise ValueError(f"y_hat {tuple(y_hat.shape)}, y {tuple(y.shape)} and valid {tuple(valid.shape)} must match")
+    valid = valid.bool()
     if not bool(valid.any()):
         return None, 0
-    if not bool(torch.isfinite(y_hat).all()):
+    selected_hat = y_hat[valid]
+    selected_y = y[valid]
+    if not bool(torch.isfinite(selected_hat).all()):
         raise FloatingPointError("the network produced non-finite predictions")
-    observed = y[valid]
-    if not bool(torch.isfinite(observed).all()):
+    if not bool(torch.isfinite(selected_y).all()):
         raise ValueError("observed targets contain non-finite values")
-    error = y_hat[valid] - observed
-    return error.square().mean(), int(valid.sum())
+    error = selected_hat - selected_y
+    return error.square().sum() / error.numel(), int(error.numel())
 
 
 @dataclass(frozen=True)
-class StepResult:
+class UpdateResult:
     skipped: bool
     n_targets: int
     loss: float | None
+    pairs_executed: int = 0
+    chunks: int = 0
 
 
-def train_step(
+def _chunks(n: int, size: int | None) -> list[tuple[int, int]]:
+    step = n if size is None else max(1, int(size))
+    return [(i, min(i + step, n)) for i in range(0, n, step)] if n else []
+
+
+def train_update(
     model: PatternMashNetwork,
     optimizer: torch.optim.Optimizer,
-    batch: dict[str, Any],
+    batch: VersionBatch,
     *,
-    device: torch.device | str = "cpu",
+    partition: str | None = "train",
+    version_chunk_size: int | None = None,
     grad_clip_norm: float | None = None,
-) -> StepResult:
-    """One joint optimisation step on a batch of windows."""
+    device: torch.device | str = "cpu",
+) -> UpdateResult:
+    """One logical joint update over every real version of ``batch``."""
     device = torch.device(device)
-    y_mask = batch["y_mask"].to(device)
-    valid = y_mask.bool()
-    if not bool(valid.any()):
-        # No observed target: skip forward, backward and the optimizer step
-        # entirely, so not even decoupled weight decay touches the parameters.
-        return StepResult(skipped=True, n_targets=0, loss=None)
-    x = batch["x"].to(device)
-    x_mask = batch["x_mask"].to(device)
-    y = batch["y"].to(device)
+    total = int(sum(int(item.valid_target_counts(partition).sum()) for item in batch.items))
+    if total == 0:
+        # No scorable target: no zero_grad, no backward, no optimizer step (no weight decay either).
+        return UpdateResult(skipped=True, n_targets=0, loss=None)
+    pairs = batch.pairs(partition, scored_only=True)  # pairs without scorable targets contribute exactly zero
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    y_hat = model(x, x_mask)  # history only: future values/masks never enter the forward path
-    loss, n_targets = masked_mse(y_hat, y, valid)
-    assert loss is not None
-    loss.backward()
+    sse_sum = 0.0
+    counted = 0
+    chunks = _chunks(len(pairs), version_chunk_size)
+    for start, stop in chunks:
+        part = batch.gather_pairs(pairs[start:stop], partition=partition)
+        valid = part["valid"].to(device)
+        y_hat = model(part["x"].to(device), part["x_mask"].to(device))  # inputs only: targets never enter forward
+        selected_hat = y_hat[valid]
+        selected_y = part["y"].to(device)[valid]
+        if not bool(torch.isfinite(selected_hat).all()):
+            raise FloatingPointError("the network produced non-finite predictions")
+        if not bool(torch.isfinite(selected_y).all()):
+            raise ValueError("observed targets contain non-finite values")
+        sse = (selected_hat - selected_y).square().sum()
+        (sse / total).backward()
+        sse_sum += float(sse.detach())
+        counted += int(valid.sum())
+    if counted != total:
+        raise AssertionError(f"scorable-target count mismatch: planned {total}, materialised {counted}")
     if grad_clip_norm is not None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
     optimizer.step()
-    return StepResult(skipped=False, n_targets=n_targets, loss=float(loss.detach()))
+    return UpdateResult(skipped=False, n_targets=total, loss=sse_sum / total, pairs_executed=len(pairs), chunks=len(chunks))
 
 
 # --------------------------------------------------------------------------- evaluation
@@ -148,7 +176,7 @@ class EvaluationResult:
     count: np.ndarray = field(init=False)
     sse_by_position: np.ndarray = field(init=False)
     count_by_position: np.ndarray = field(init=False)
-    n_windows: int = 0
+    n_versions: int = 0
 
     def __post_init__(self) -> None:
         self.sse = np.zeros(self.signals, dtype=np.float64)
@@ -157,29 +185,30 @@ class EvaluationResult:
         self.sse_by_position = np.zeros(self.horizon, dtype=np.float64)
         self.count_by_position = np.zeros(self.horizon, dtype=np.int64)
 
-    def update(self, y_hat: torch.Tensor, y: torch.Tensor, y_mask: torch.Tensor) -> None:
-        if y_hat.shape != y.shape or y.shape != y_mask.shape:
-            raise ValueError("prediction/target/mask shapes differ")
-        if not bool(torch.isfinite(y_hat).all()):
+    def update(self, y_hat: torch.Tensor, y: torch.Tensor, valid: torch.Tensor) -> None:
+        """Accumulate ``[B,V,S,P]`` predictions; only ``valid`` entries are scored."""
+        if y_hat.shape != y.shape or y.shape != valid.shape:
+            raise ValueError("prediction/target/validity shapes differ")
+        valid = valid.bool()
+        if not bool(torch.isfinite(y_hat[valid]).all()):
             raise FloatingPointError("the network produced non-finite predictions")
-        valid = y_mask.bool()
         if not bool(torch.isfinite(y[valid]).all()):
             raise ValueError("observed targets contain non-finite values")
-        y_safe = torch.where(valid, y, torch.zeros_like(y))
-        diff = torch.where(valid, y_hat - y_safe, torch.zeros_like(y_hat)).double()
+        diff = torch.zeros(y.shape, dtype=torch.float64, device=y.device)
+        diff[valid] = (y_hat[valid] - y[valid]).double()
         self.sse += diff.square().sum(dim=(0, 1, 3)).cpu().numpy()
         self.sae += diff.abs().sum(dim=(0, 1, 3)).cpu().numpy()
         self.count += valid.sum(dim=(0, 1, 3)).cpu().numpy()
         self.sse_by_position += diff.square().sum(dim=(0, 1, 2)).cpu().numpy()
         self.count_by_position += valid.sum(dim=(0, 1, 2)).cpu().numpy()
-        self.n_windows += int(y.shape[0])
+        self.n_versions += int(valid.flatten(2).any(-1).sum())
 
     def aggregate(self) -> dict[str, Any]:
         n = int(self.count.sum())
         sse = float(self.sse.sum())
         mse = _safe_div(sse, n)
         return {
-            "windows": self.n_windows,
+            "versions": self.n_versions,
             "observed_targets": n,
             "sse": sse,
             "mse": mse,
@@ -215,18 +244,29 @@ class EvaluationResult:
             "aggregate": self.aggregate(),
             "per_position": per_position,
             "per_signal": per_signal,
-            "note": "Raw-scale errors (no normalisation); aggregate = total SSE / total observed targets across batches.",
+            "note": "Raw-scale errors (no normalisation); aggregate = total SSE / total scored targets over all "
+            "versions of the partition (never an average of chunk or version means).",
         }
 
 
 @torch.no_grad()
-def evaluate(model: PatternMashNetwork, loader: DataLoader, device: torch.device | str = "cpu") -> EvaluationResult:
+def evaluate(
+    model: PatternMashNetwork,
+    batch: VersionBatch,
+    partition: str | None,
+    *,
+    version_chunk_size: int | None = None,
+    device: torch.device | str = "cpu",
+) -> EvaluationResult:
+    """Rolling-origin evaluation: every eligible version of the partition predicts its own interval."""
     device = torch.device(device)
     model.eval()
     result = EvaluationResult(model.config.signal, model.config.prediction.d_p)
-    for batch in loader:
-        y_hat = model(batch["x"].to(device), batch["x_mask"].to(device))
-        result.update(y_hat, batch["y"].to(device), batch["y_mask"].to(device))
+    pairs = batch.pairs(partition, scored_only=True)
+    for start, stop in _chunks(len(pairs), version_chunk_size):
+        part = batch.gather_pairs(pairs[start:stop], partition=partition)
+        y_hat = model(part["x"].to(device), part["x_mask"].to(device))
+        result.update(y_hat, part["y"].to(device), part["valid"].to(device))
     return result
 
 
@@ -245,17 +285,28 @@ def peak_rss_bytes() -> int:
     return int(usage if sys.platform == "darwin" else usage * 1024)
 
 
-def _target_values(dataset: PreparedDataset, origins: Sequence[int], horizon: int) -> np.ndarray:
-    cells = np.zeros(dataset.mask.shape, dtype=bool)
-    for origin in origins:
-        cells[origin : origin + horizon] = True
-    cells &= dataset.mask
-    return dataset.observations[cells]
+def build_timeline(
+    dataset: PreparedDataset,
+    net: NetworkConfig,
+    policy: SchedulePolicy,
+    splits: SplitSpec | Sequence[tuple[str, DateRange]] | None,
+    dtype: torch.dtype,
+) -> VersionedTimeline:
+    """Plan the dataset's versions and wrap it as one batch item (model dtype at runtime)."""
+    plan = plan_versions(dataset.dates, T=net.d_model, P=net.prediction.d_p, policy=policy)
+    assignment = None if splits is None else assign_partitions(plan, splits)
+    values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
+    return VersionedTimeline(values, mask, plan, assignment=assignment, name=str(dataset.root))
 
 
-def _loader(values: torch.Tensor, mask: torch.Tensor, origins: Sequence[int], net: NetworkConfig, batch_size: int, **kw: Any) -> DataLoader:
-    dataset = ForecastWindowDataset(values, mask, origins, history=net.d_model, horizon=net.prediction.d_p)
-    return DataLoader(dataset, batch_size=batch_size, **kw)
+def _scored_target_values(timeline: VersionedTimeline, partition: str) -> np.ndarray:
+    """Observed target values of a partition's scorable slots (for the output-range report only)."""
+    plan = timeline.plan
+    slots = timeline.target_slot_validity(partition)
+    rows = np.unique(plan.target_rows[slots])
+    mask = timeline.mask.numpy()
+    values = timeline.values.double().numpy()
+    return values[rows][mask[rows]] if rows.size else np.zeros(0)
 
 
 def _parameter_report(model: PatternMashNetwork, net: NetworkConfig) -> dict[str, Any]:
@@ -287,6 +338,22 @@ def _write_json(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+def write_version_table(path: Path, rows: list[dict[str, Any]]) -> None:
+    buffer = io.StringIO(newline="")
+    if rows:
+        writer = csv.DictWriter(buffer, fieldnames=list(rows[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_bytes(buffer.getvalue().encode("utf-8"))
+    tmp.replace(path)
+
+
+def _unconfirmed_warning(policy: SchedulePolicy, log: Callable[[str], None]) -> None:
+    if not policy.confirmed:
+        log(f"WARNING: version schedule [{policy.describe()}] is {policy.status}; results depend on it")
+
+
 # --------------------------------------------------------------------------- training run
 def run_training(
     config: RunConfig,
@@ -310,74 +377,77 @@ def run_training(
     seed_everything(seed, config.runtime.deterministic)
     device = config.runtime.torch_device()
     dtype = config.runtime.torch_dtype
+    chunk = config.execution.version_chunk_size
 
     dataset = load_dataset(path)
     for warning in dataset.warnings:
         log(f"dataset warning: {warning}")
     net = config.resolve_network(dataset.S)
-    horizon = net.prediction.d_p
-    plan = plan_windows(
-        dataset.mask, dataset.dates, history=net.d_model, horizon=horizon, stride=config.stride, ranges=config.splits.partitions()
-    )
-    train_part = plan.partitions.get("train")
-    if train_part is None or train_part.usable == 0:
-        raise ValueError(f"no usable training windows; window report: {json.dumps(plan.report())}")
+    policy = config.schedule
+    _unconfirmed_warning(policy, log)
+    timeline = build_timeline(dataset, net, policy, config.splits, dtype)
+    plan = timeline.plan
+    batch = VersionBatch([timeline])
+    summary_plan = plan_summary(plan, timeline.stats, timeline.assignment)
+    train_targets = int(timeline.valid_target_counts("train").sum()) if "train" in timeline.assignment.names else 0
+    if train_targets == 0:
+        raise ValueError(f"no scorable training targets; version plan: {json.dumps(summary_plan)}")
     range_report = output_range_compatibility(
-        net.prediction.fc_combine_activation, _target_values(dataset, train_part.origins, horizon)
+        net.prediction.fc_combine_activation, _scored_target_values(timeline, "train")
     )
     if range_report.get("compatible") is False:
         log(f"WARNING: {range_report['message']}")
 
-    values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
     torch.manual_seed(seed)  # parameter initialisation is seeded externally and recorded
     model = PatternMashNetwork(net).to(device=device, dtype=dtype)
     optimizer = config.training.optimizer.build(model.parameters())
-    generator = torch.Generator().manual_seed(seed)
 
     resolved_config = config.to_dict(network=net, dataset_path=path.resolve())
-    start_epoch, global_step = 0, 0
+    version_policy = policy.metadata(plan.T, plan.P)
+    start_epoch, global_step, skipped_updates = 0, 0, 0
     history: list[dict[str, Any]] = []
     best: dict[str, Any] = {"validation_mse": None, "epoch": None}
     if resume is not None:
         payload = load_checkpoint(resume)
         if NetworkConfig.from_dict(payload["network_config"]) != net:
             raise ValueError("cannot resume: the checkpoint architecture differs from the configuration")
+        if payload["version_policy"]["schedule"] != policy.to_dict():
+            raise ValueError("cannot resume: the checkpoint was trained under a different version schedule")
         check_inference_compatibility(payload, dataset)
         model.feature.load_state_dict(payload["feature_state_dict"], strict=True)
         model.prediction.load_state_dict(payload["prediction_state_dict"], strict=True)
         optimizer.load_state_dict(payload["optimizer"]["state_dict"])
         state = payload["run_state"]
         start_epoch, global_step = int(state["epoch"]), int(state["global_step"])
-        generator.set_state(state["data_generator_state"])
+        skipped_updates = int(state.get("skipped_updates", 0))
         torch.set_rng_state(state["torch_rng_state"])
         history = list(payload.get("metrics_history", []))
         best = dict(state.get("best", best))
         log(f"resumed from {resume} at epoch {start_epoch}, step {global_step}")
     else:
         _write_json(output_dir / "run_config.resolved.json", resolved_config)
-        _write_json(output_dir / "window_report.json", plan.report())
+        _write_json(output_dir / "version_plan.json", summary_plan)
+        write_version_table(output_dir / "versions.csv", version_rows(plan, timeline.stats, timeline.assignment))
 
-    train_loader = _loader(
-        values, mask, train_part.origins, net, config.training.batch_size, shuffle=config.training.shuffle, generator=generator
-    )
-    eval_loaders = {
-        name: _loader(values, mask, part.origins, net, config.training.eval_batch_size, shuffle=False)
-        for name, part in plan.partitions.items()
-        if name in ("train", "validation") and part.usable
-    }
+    eval_partitions = [name for name in ("train", "validation") if name in timeline.assignment.names]
 
     def evaluate_all() -> dict[str, EvaluationResult]:
-        return {name: evaluate(model, loader, device) for name, loader in eval_loaders.items()}
+        return {
+            name: evaluate(model, batch, name, version_chunk_size=chunk, device=device)
+            for name in eval_partitions
+            if timeline.valid_target_counts(name).sum() > 0
+        }
 
     metrics_path = output_dir / "metrics.jsonl"
     if start_epoch == 0 and not history:
         initial = {name: res.aggregate() for name, res in evaluate_all().items()}
-        history.append({"epoch": 0, "global_step": 0, "train_loss_weighted": None, "evaluation": initial})
+        history.append({"epoch": 0, "global_step": 0, "train_loss": None, "evaluation": initial})
         with metrics_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(history[-1]) + "\n")
         log("epoch 0 (initialisation): " + ", ".join(f"{k} mse={v['mse']:.6g}" for k, v in initial.items()))
 
     max_steps = config.training.max_steps
+    interval = config.training.eval_interval
 
     def checkpoint_payload(epoch: int) -> dict[str, Any]:
         return {
@@ -392,9 +462,9 @@ def run_training(
             "run_state": {
                 "epoch": epoch,
                 "global_step": global_step,
+                "skipped_updates": skipped_updates,
                 "seed": seed,
                 "torch_rng_state": torch.get_rng_state(),
-                "data_generator_state": generator.get_state(),
                 "best": dict(best),
             },
             "run_config": resolved_config,
@@ -402,38 +472,47 @@ def run_training(
             "feature_schema": dataset.feature_schema(),
             "preprocessing": preprocessing_mode(dataset),
             "model_dtype": config.runtime.dtype,
-            "window_spec": {"history_T": net.d_model, "horizon_P": horizon, "stride": config.stride},
+            "version_policy": version_policy,
+            "version_plan_run_metadata": {
+                "V_derived_for_training_timeline": plan.V,
+                "plan_fingerprint": plan.fingerprint(),
+                "note": "run metadata only; V is re-derived for any other timeline",
+            },
+            "execution": config.execution.to_dict(),
+            "training": config.training.to_dict(),
             "splits": config.splits.to_dict(),
-            "window_report": plan.report(),
             "output_range_report": range_report,
             "metrics_history": history,
             "token_order": TOKEN_ORDER,
         }
 
     epoch = start_epoch
+    last_loss: float | None = None
     for epoch in range(start_epoch + 1, config.training.epochs + 1):
         if max_steps is not None and global_step >= max_steps:
             epoch -= 1
             break
-        weighted, n_total, skipped, steps = 0.0, 0, 0, 0
-        for batch in train_loader:
-            if max_steps is not None and global_step >= max_steps:
-                break
-            result = train_step(model, optimizer, batch, device=device, grad_clip_norm=config.training.grad_clip_norm)
-            if result.skipped:
-                skipped += 1
-                continue
+        result = train_update(
+            model, optimizer, batch, partition="train", version_chunk_size=chunk,
+            grad_clip_norm=config.training.grad_clip_norm, device=device,
+        )
+        if result.skipped:
+            skipped_updates += 1
+        else:
             global_step += 1
-            steps += 1
-            weighted += float(result.loss) * result.n_targets
-            n_total += result.n_targets
+            last_loss = result.loss
+        final_epoch = epoch == config.training.epochs or (max_steps is not None and global_step >= max_steps)
+        if epoch % interval != 0 and not final_epoch:
+            continue
         evaluation = {name: res.aggregate() for name, res in evaluate_all().items()}
         record = {
             "epoch": epoch,
             "global_step": global_step,
-            "steps": steps,
-            "skipped_empty_target_batches": skipped,
-            "train_loss_weighted": _safe_div(weighted, n_total),
+            "skipped_empty_updates": skipped_updates,
+            "train_loss": last_loss,
+            "scored_train_targets_per_update": result.n_targets,
+            "versions_executed_per_update": result.pairs_executed,
+            "execution_chunks_per_update": result.chunks,
             "evaluation": evaluation,
         }
         history.append(record)
@@ -447,10 +526,9 @@ def run_training(
         atomic_torch_save(payload, output_dir / "checkpoint_last.pt")
         if improved:
             atomic_torch_save(payload, output_dir / "checkpoint_best.pt")
-        log(
-            f"epoch {epoch} step {global_step}: train_loss={record['train_loss_weighted']} "
-            + ", ".join(f"{k} mse={v['mse']:.6g}" for k, v in evaluation.items())
-        )
+        loss_text = "none (no update with a scorable training target yet)" if last_loss is None else f"{last_loss:.6g}"
+        log(f"epoch {epoch} step {global_step}: train_loss={loss_text} "
+            + ", ".join(f"{k} mse={v['mse']:.6g}" for k, v in evaluation.items()))
 
     final = {name: res.report(dataset.feature_ids) for name, res in evaluate_all().items()}
     summary = {
@@ -460,12 +538,15 @@ def run_training(
         "seed": seed,
         "epochs_completed": epoch,
         "global_step": global_step,
+        "skipped_empty_updates": skipped_updates,
         "best": best,
         "dataset": dataset.summary(),
         "dataset_identity": dataset.identity(),
-        "window_report": plan.report(),
+        "version_plan": summary_plan,
         "parameters": _parameter_report(model, net),
-        "attention_cost_per_train_batch": attention_cost(net, batch_size=config.training.batch_size, dtype=config.runtime.dtype),
+        "attention_cost_per_execution_chunk": attention_cost(
+            net, pairs=min(chunk or batch.B * plan.V, batch.B * plan.V), dtype=config.runtime.dtype
+        ),
         "output_range_report": range_report,
         "final_evaluation": final,
         "metrics_history": history,
@@ -484,7 +565,7 @@ def evaluate_checkpoint(
     dataset_path: str | Path | None = None,
     partitions: Sequence[str] | None = None,
     date_range: DateRange | None = None,
-    batch_size: int = 64,
+    version_chunk_size: int | None = None,
     device: str = "cpu",
 ) -> dict[str, Any]:
     payload = load_checkpoint(checkpoint_path)
@@ -494,7 +575,7 @@ def evaluate_checkpoint(
     torch_device = resolve_device(device)
     model = model_from_checkpoint(payload, torch_device).eval()
     net = model.config
-    horizon = net.prediction.d_p
+    policy = SchedulePolicy.from_dict(payload["version_policy"]["schedule"])
     if date_range is not None:
         ranges = [("custom", date_range)]
     else:
@@ -502,25 +583,28 @@ def evaluate_checkpoint(
         ranges = [(name, rng) for name, rng in splits if partitions is None or name in partitions]
         if not ranges:
             raise ValueError(f"none of the requested partitions {partitions} is defined in the checkpoint splits")
-    plan = plan_windows(
-        dataset.mask, dataset.dates, history=net.d_model, horizon=horizon, stride=payload["window_spec"]["stride"], ranges=ranges
-    )
-    values, mask = to_model_tensors(dataset.observations, dataset.mask, model.feature.conv.weight.dtype)
+    timeline = build_timeline(dataset, net, policy, ranges, model.feature.conv.weight.dtype)
+    batch = VersionBatch([timeline])
     results: dict[str, Any] = {}
-    for name, part in plan.partitions.items():
-        if not part.usable:
-            results[name] = {"aggregate": {"windows": 0, "observed_targets": 0, "mse": None}, "per_signal": []}
+    for name, _ in ranges:
+        if timeline.valid_target_counts(name).sum() == 0:
+            results[name] = {"aggregate": {"versions": 0, "observed_targets": 0, "mse": None}, "per_signal": []}
             continue
-        loader = _loader(values, mask, part.origins, net, batch_size, shuffle=False)
-        results[name] = evaluate(model, loader, torch_device).report(dataset.feature_ids)
+        results[name] = evaluate(model, batch, name, version_chunk_size=version_chunk_size, device=torch_device).report(
+            dataset.feature_ids
+        )
         results[name]["output_range_report"] = output_range_compatibility(
-            net.prediction.fc_combine_activation, _target_values(dataset, part.origins, horizon)
+            net.prediction.fc_combine_activation, _scored_target_values(timeline, name)
         )
     return {
         "checkpoint": {"path": str(Path(checkpoint_path).resolve()), "epoch": payload["run_state"]["epoch"]},
         "compatibility": compatibility,
-        "window_report": plan.report(),
+        "version_policy": payload["version_policy"],
+        "version_plan": plan_summary(timeline.plan, timeline.stats, timeline.assignment),
         "results": results,
+        "evaluation_note": "rolling-origin evaluation with fixed weights: each eligible version of a partition "
+        "predicts its own P-day interval from the observations visible at its cutoff (which may include earlier "
+        "training-period measurements); empty-history versions and boundary-crossing intervals are not scored",
         "caveat": "raw-scale errors; normalisation deferred by the dataset contract",
     }
 
@@ -530,64 +614,70 @@ def forward_dry_run(
     config: RunConfig,
     dataset: PreparedDataset,
     *,
-    max_batches: int,
-    batch_size: int,
+    max_versions: int,
+    version_chunk_size: int | None = None,
     device: str | None = None,
     backward_check: bool = False,
 ) -> dict[str, Any]:
-    """Bounded forward pass with freshly initialised (seeded) weights; no optimizer, no training."""
+    """Bounded forward pass over a subset of the FULL plan with seeded random weights; no optimizer."""
     net = config.resolve_network(dataset.S)
-    horizon = net.prediction.d_p
-    plan = plan_windows(
-        dataset.mask, dataset.dates, history=net.d_model, horizon=horizon, stride=config.stride, ranges=config.splits.partitions()
-    )
-    origins = sorted(o for part in plan.partitions.values() for o in part.origins)
-    if not origins:
-        raise ValueError("no usable windows for the dry run")
-    wanted = min(len(origins), max_batches * batch_size)
-    picks = sorted({origins[int(i)] for i in np.linspace(0, len(origins) - 1, wanted).round()})
     torch_device = resolve_device(device or config.runtime.device)
     dtype = config.runtime.torch_dtype
     seed_everything(config.runtime.seed, config.runtime.deterministic)
-    values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
+    timeline = build_timeline(dataset, net, config.schedule, config.splits, dtype)
+    plan = timeline.plan
+    batch = VersionBatch([timeline])
+    candidates = np.nonzero(timeline.stats.history_eligible)[0]
+    if candidates.size == 0:
+        candidates = np.arange(plan.V)
+    wanted = min(int(max_versions), candidates.size)
+    picks = np.unique(candidates[np.linspace(0, candidates.size - 1, wanted).round().astype(np.int64)])
+    torch.manual_seed(config.runtime.seed)
     model = PatternMashNetwork(net).to(device=torch_device, dtype=dtype)
-    loader = _loader(values, mask, picks, net, batch_size, shuffle=False)
+    pairs = np.stack([np.zeros_like(picks), picks], axis=1)
     rss_before = peak_rss_bytes()
     started = time.time()
-    batches = []
-    for batch in loader:
-        x, x_mask = batch["x"].to(torch_device), batch["x_mask"].to(torch_device)
+    chunks_report = []
+    for start, stop in _chunks(len(pairs), version_chunk_size):
+        part = batch.gather_pairs(pairs[start:stop], partition=None)
+        x, x_mask = part["x"].to(torch_device), part["x_mask"].to(torch_device)
+        t0 = time.time()
         with torch.set_grad_enabled(backward_check):
             z = model.feature(x, x_mask)
             y_hat = model.prediction(z)
-            loss, n_targets = masked_mse(y_hat, batch["y"].to(torch_device), batch["y_mask"].to(torch_device))
+            loss, n_targets = masked_mse(y_hat, part["y"].to(torch_device), part["valid"].to(torch_device))
             if backward_check and loss is not None:
                 model.zero_grad(set_to_none=True)
                 loss.backward()  # gradient check only: no optimizer exists, parameters are untouched
-        batches.append(
-            {
-                "x_shape": list(x.shape),
-                "Z_shape": list(z.shape),
-                "y_hat_shape": list(y_hat.shape),
-                "Z_finite": bool(torch.isfinite(z).all()),
-                "y_hat_finite": bool(torch.isfinite(y_hat).all()),
-                "empty_history_slices": int((~x_mask.flatten(2).any(-1)).sum()),
-                "observed_targets": n_targets,
-                "masked_mse_untrained_raw_scale": None if loss is None else float(loss.detach()),
-            }
-        )
+        entry = {
+            "version_ids": part["pair_v"].tolist(),
+            "x_shape": list(x.shape),
+            "Z_shape": list(z.shape),
+            "y_hat_shape": list(y_hat.shape),
+            "Z_finite": bool(torch.isfinite(z).all()),
+            "y_hat_finite": bool(torch.isfinite(y_hat).all()),
+            "empty_pairs": int((~x_mask.flatten(2).any(-1)).sum()),
+            "observed_targets": n_targets,
+            "masked_mse_untrained_raw_scale": None if loss is None else float(loss.detach()),
+            "seconds": round(time.time() - t0, 3),
+        }
         if backward_check:
-            batches[-1]["all_gradients_finite"] = all(
+            entry["all_gradients_finite"] = all(
                 p.grad is None or bool(torch.isfinite(p.grad).all()) for p in model.parameters()
             )
+        chunks_report.append(entry)
     return {
-        "purpose": "bounded forward dry run with seeded random initialisation (no optimizer, no training)",
+        "purpose": "bounded forward dry run over a subset of the full version plan with seeded random "
+        "initialisation (no optimizer, no training); the plan itself is not capped",
         "network": net.to_dict(),
         "parameters": _parameter_report(model, net),
-        "attention_cost_per_batch": attention_cost(net, batch_size=batch_size, dtype=config.runtime.dtype),
-        "window_report": plan.report(),
-        "windows_evaluated": len(picks),
-        "batches": batches,
+        "version_plan": plan_summary(plan, timeline.stats, timeline.assignment),
+        "versions_executed": int(picks.size),
+        "version_chunk_size": version_chunk_size,
+        "attention_cost_per_execution_chunk": attention_cost(
+            net, pairs=min(version_chunk_size or picks.size, picks.size), dtype=config.runtime.dtype
+        ),
+        "chunks": chunks_report,
         "backward_check": backward_check,
         "elapsed_seconds": round(time.time() - started, 3),
         "peak_rss_bytes_before": rss_before,

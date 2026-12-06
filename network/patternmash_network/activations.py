@@ -1,9 +1,12 @@
-"""Whitelisted, parameter-free activation functions.
+"""Whitelisted, parameter-free, element-wise activation functions.
 
 The four activations of the network are explicit configuration choices. File
 configurations *name* an activation (optionally with arguments); names are
 resolved through the fixed registry below into torch modules. Nothing read from
-a configuration file is ever evaluated as code or as an expression.
+a configuration file is ever evaluated as code or as an expression, and no
+callable outside the registry is accepted: every registry activation acts on
+each scalar independently, so it can never couple different ``(b, v)`` items,
+tokens or channels.
 
 No original activation choices were supplied with the specification, so this
 module deliberately has no "default" activation: every configuration must say
@@ -212,23 +215,16 @@ def _named_from_module(module: nn.Module) -> NamedActivation | None:
     return None
 
 
-def _probe_shape_preserving(fn: Callable[..., Any], field: str) -> None:
-    probe = torch.linspace(-3.0, 3.0, 24).reshape(2, 3, 4)
-    with torch.no_grad():
-        out = fn(probe.clone())
-    if not isinstance(out, torch.Tensor) or out.shape != probe.shape:
-        got = tuple(out.shape) if isinstance(out, torch.Tensor) else type(out).__name__
-        raise ValueError(f"{field} must be shape-preserving: input {tuple(probe.shape)} produced {got}")
-
-
-def resolve_activation(value: Any, *, field: str) -> Callable[[torch.Tensor], torch.Tensor]:
-    """Resolve a configuration value into a shape-preserving callable.
+def resolve_activation(value: Any, *, field: str) -> NamedActivation:
+    """Resolve a configuration value into a named registry activation.
 
     Accepts a registry name, a ``{"name": ..., "args": {...}}`` mapping, a
-    :class:`NamedActivation`, a standard torch activation module/function (mapped
-    to its registry equivalent so it can be serialised), or — for in-memory use
-    only — another parameter-free shape-preserving callable, which cannot be
-    written to a checkpoint.
+    :class:`NamedActivation`, or a standard torch activation module/function that
+    maps unambiguously onto a registry entry. Every registry activation is
+    parameter-free and element-wise, so it cannot add layers or couple different
+    ``(b, v)`` items (or tokens) of a batch. Any other callable is rejected: an
+    arbitrary shape-preserving callable could still mix batch/version items
+    (e.g. a softmax over dimension 0) and could not be serialised.
     """
     if isinstance(value, NamedActivation):
         return value
@@ -238,13 +234,11 @@ def resolve_activation(value: Any, *, field: str) -> Callable[[torch.Tensor], to
         named = _named_from_module(value)
         if named is not None:
             return named
-        if any(True for _ in value.parameters()):
-            raise ValueError(
-                f"{field} must be parameter-free; {type(value).__name__} has trainable parameters, "
-                "which would add layers to the specified architecture"
-            )
-        _probe_shape_preserving(value, field)
-        return value
+        raise ValueError(
+            f"{field}: {type(value).__name__} is not a registry activation. Only named, parameter-free, "
+            f"element-wise activations are allowed ({', '.join(ACTIVATION_NAMES)}); custom modules could add "
+            "parameters or couple batch/version items"
+        )
     if callable(value):
         try:
             alias = _FUNCTION_ALIASES.get(value)
@@ -252,10 +246,14 @@ def resolve_activation(value: Any, *, field: str) -> Callable[[torch.Tensor], to
             alias = None
         if alias is not None:
             return NamedActivation(alias)
-        _probe_shape_preserving(value, field)
-        return value
+        raise ValueError(
+            f"{field}: {value!r} is not a registry activation. Only named, parameter-free, element-wise "
+            f"activations are allowed ({', '.join(ACTIVATION_NAMES)}); a custom callable could couple "
+            "batch/version items and cannot be recorded in a checkpoint"
+        )
     raise TypeError(
-        f"{field} must be an activation name, a {{'name', 'args'}} mapping or a callable; got {type(value).__name__}"
+        f"{field} must be an activation name, a {{'name', 'args'}} mapping or a torch activation; "
+        f"got {type(value).__name__}"
     )
 
 
@@ -317,15 +315,15 @@ def output_range_compatibility(fn: Any, observed_targets: Any) -> dict[str, Any]
     import numpy as np
 
     values = np.asarray(observed_targets, dtype=np.float64).reshape(-1)
+    # Counts only: the report is printed and stored in run artefacts, so it never
+    # carries target values (not even their minimum or maximum).
     report: dict[str, Any] = {
         "activation": describe_activation(fn),
         "n_targets": int(values.size),
-        "target_min": float(values.min()) if values.size else None,
-        "target_max": float(values.max()) if values.size else None,
     }
     rng = activation_output_range(fn)
     if rng is None:
-        report.update(known_range=False, compatible=None, message="output range of a custom activation is unknown")
+        report.update(known_range=False, compatible=None, message="output range of this activation is unknown")
         return report
     low, high, low_inc, high_inc = rng
     below = (values < low) | ((values == low) & (not low_inc))
@@ -346,7 +344,7 @@ def output_range_compatibility(fn: Any, observed_targets: Any) -> dict[str, Any]
         report["message"] = (
             f"INCOMPATIBLE: output activation {report['activation']} can only produce values in "
             f"{lo}{low}, {high}{hi}, but {n_bad} of {values.size} observed targets lie outside it "
-            f"(target range [{report['target_min']}, {report['target_max']}]). "
+            f"({report['n_below']} below, {report['n_above']} above). "
             "Nothing was changed: the activation, data and targets are left as configured."
         )
     else:

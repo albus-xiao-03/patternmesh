@@ -95,6 +95,49 @@ def test_output_shapes_with_version_axis():
     assert model.prediction(z).shape == (3, 2, 3, 2)
 
 
+def test_vectorized_execution_matches_explicit_per_pair_execution(rng):
+    """Acceptance item 5: B*V vectorisation never mixes (b, v) pairs."""
+    torch.manual_seed(11)
+    model = PatternMashNetwork(fixture_net()).double()
+    _set_dense(model, rng)
+    b_size, v_size = 2, 3
+    x = torch.tensor(rng.normal(size=(b_size, v_size, 3, 5)))
+    x_mask = torch.tensor(rng.random((b_size, v_size, 3, 5)) > 0.35)
+    x_mask[0, 1] = False  # one empty pair inside the batch
+    y_hat = model(x, x_mask)
+    z = model.feature(x, x_mask)
+    weights = torch.tensor(rng.normal(size=y_hat.shape))
+    (y_hat * weights).sum().backward()
+    vectorised_grads = [p.grad.clone() for p in model.parameters()]
+    model.zero_grad(set_to_none=True)
+    summed = [torch.zeros_like(p) for p in model.parameters()]
+    for b in range(b_size):
+        for v in range(v_size):
+            xs, ms = x[b : b + 1, v : v + 1], x_mask[b : b + 1, v : v + 1]
+            out = model(xs, ms)
+            torch.testing.assert_close(out[0, 0], y_hat[b, v], rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(model.feature(xs, ms)[0, 0], z[b, v], rtol=1e-12, atol=1e-12)
+            model.zero_grad(set_to_none=True)
+            (out * weights[b : b + 1, v : v + 1]).sum().backward()
+            for acc, p in zip(summed, model.parameters(), strict=True):
+                if p.grad is not None:
+                    acc += p.grad
+    for a, b in zip(vectorised_grads, summed, strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-12)
+    # Perturbing one pair's input AND mask leaves every other pair's outputs unchanged.
+    x2, m2 = x.clone(), x_mask.clone()
+    x2[1, 2] = torch.tensor(rng.normal(size=(3, 5))) * 100
+    m2[1, 2] = ~m2[1, 2]
+    with torch.no_grad():
+        z2 = model.feature(x2, m2)
+        y2 = model(x2, m2)
+    others = [(b, v) for b in range(b_size) for v in range(v_size) if (b, v) != (1, 2)]
+    for b, v in others:
+        torch.testing.assert_close(z2[b, v], z[b, v].detach(), rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(y2[b, v], y_hat[b, v].detach(), rtol=1e-12, atol=1e-12)
+    assert not torch.allclose(z2[1, 2], z[1, 2].detach())
+
+
 # --------------------------------------------------------------------------- item 3
 @pytest.mark.parametrize("k", [3, 5])
 def test_convolution_matches_explicit_loop(k, rng):

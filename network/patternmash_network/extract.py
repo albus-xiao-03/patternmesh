@@ -1,20 +1,26 @@
-"""Feature-only extraction from a feature export.
+"""Feature-only extraction over the logical version plan.
 
 Only ``ACHGateFeature`` is constructed and called; the predictor is never built.
-Outputs are written to a staging directory and atomically renamed:
+The version plan is re-derived on the given dataset with the export's recorded
+version-generation policy, so new dates or values are allowed while the
+feature schema stays compatible. Outputs (``B = 1`` timeline) are staged and
+atomically renamed:
 
-* ``features.npy``      — ``[W, 1, N, C]`` (token layout, ``n = t*S + s``) or
-                           ``[W, 1, S, T, C]`` (``--layout signal_time``)
-* ``history_mask.npy``  — ``[W, 1, S, T]`` availability of each history cell
-* ``token_mask.npy``    — ``[W, 1, N]`` availability in token order
-* ``windows.csv``       — origin index/date and history date span per window
-* ``signals.csv``       — ordered signal mapping (contract feature columns)
-* ``tokens.csv``        — token index -> (history offset t, signal s, feature_id)
-* ``extraction_manifest.json`` — provenance, compatibility, semantics, hashes
+* ``features.npy``          ``[1, V, N, C]`` tokens (``n = t*S + s``) or ``[1, V, S, T, C]``
+* ``input_mask.npy``        ``[1, V, S, T]`` M_X of each version (visible and observed)
+* ``token_mask.npy``        ``[1, V, N]``    M_X in token order
+* ``version_id.npy``        ``[1, V]``       stable plan IDs (never renumbered by filters)
+* ``prediction_origin.npy`` ``[1, V]``       row of each version's first predicted day
+* ``input_rows.npy``        ``[1, V, T]``    canonical row of every input slot (-1 = padding)
+* ``input_visible.npy``     ``[1, V, T]``    slot visible at the version's cutoff
+* ``versions.csv``          per-version origin/cutoff dates, context/target date ranges, counts
+* ``signals.csv``           ordered signal mapping (contract feature columns)
+* ``tokens.csv``            token index -> (slot t, signal s, feature_id)
+* ``extraction_manifest.json`` policy, plan fingerprint, compatibility, semantics, hashes
 
-Features are window-context latent features: they are not information available
-at each token's own timestamp and are not corrected clinical values. The
-canonical measurements are never modified.
+These are version-context latent features (see ``VERSION_CONTEXT_NOTE``): they
+are conditioned on the observations visible at each version's cutoff and are
+not corrected clinical values. The canonical measurements are never modified.
 """
 
 from __future__ import annotations
@@ -31,12 +37,11 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
 from ._version import __version__
 from .checkpoint import (
     TOKEN_ORDER,
-    WINDOW_CONTEXT_NOTE,
+    VERSION_CONTEXT_NOTE,
     check_inference_compatibility,
     load_feature_export,
     utc_now,
@@ -44,11 +49,18 @@ from .checkpoint import (
 from .dataset import FEATURE_COLUMNS, load_dataset, sha256_file
 from .layout import tokens_to_signal_time
 from .runconfig import resolve_device
-from .windows import HistoryWindowDataset, extraction_origins, to_model_tensors
+from .versions import (
+    SchedulePolicy,
+    VersionBatch,
+    VersionedTimeline,
+    plan_versions,
+    to_model_tensors,
+    version_rows,
+)
 
 __all__ = ["EXTRACTION_FORMAT", "extract_features"]
 
-EXTRACTION_FORMAT = "patternmash_network.extraction.v1"
+EXTRACTION_FORMAT = "patternmash_network.extraction.v2"
 _NUMPY_DTYPES = {torch.float32: np.float32, torch.float64: np.float64}
 
 
@@ -65,16 +77,14 @@ def extract_features(
     export_path: str | Path,
     dataset_path: str | Path,
     output_dir: str | Path,
-    stride: int = 1,
-    batch_size: int = 16,
+    version_chunk_size: int | None = None,
     layout: str = "tokens",
     first_origin_date: dt.date | None = None,
     last_origin_date: dt.date | None = None,
-    skip_empty_histories: bool = False,
     device: str = "cpu",
 ) -> dict[str, Any]:
     if layout not in ("tokens", "signal_time"):
-        raise ValueError("layout must be 'tokens' ([W,1,N,C]) or 'signal_time' ([W,1,S,T,C])")
+        raise ValueError("layout must be 'tokens' ([B,V,N,C]) or 'signal_time' ([B,V,S,T,C])")
     output_dir = Path(output_dir)
     if output_dir.exists():
         raise FileExistsError(f"{output_dir} already exists; extraction outputs are never overwritten")
@@ -85,73 +95,58 @@ def extract_features(
 
     s, t, n, c = module.signal, module.d_model, module.n_tokens, module.latent_width
     dtype = module.conv.weight.dtype
-    origins = extraction_origins(
-        dataset.D,
-        dataset.dates,
-        history=t,
-        stride=stride,
-        first_origin_date=first_origin_date,
-        last_origin_date=last_origin_date,
-    )
+    version_policy = info["version_policy"]
+    policy = SchedulePolicy.from_dict(version_policy["schedule"])
+    plan = plan_versions(dataset.dates, T=t, P=int(version_policy["P"]), policy=policy)
     values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
-    empty = {o: not bool(mask[o - t : o].any()) for o in origins}
-    if skip_empty_histories:
-        origins = [o for o in origins if not empty[o]]
-    if not origins:
-        raise ValueError("no extraction windows match the requested origin range")
-    n_windows = len(origins)
+    timeline = VersionedTimeline(values, mask, plan, name=str(dataset.root))
+    batch = VersionBatch([timeline])
+
+    selected = np.arange(plan.V)
+    origin_dates = np.array([plan.origin_date(v) for v in range(plan.V)])
+    if first_origin_date is not None:
+        selected = selected[origin_dates[selected] >= first_origin_date]
+    if last_origin_date is not None:
+        selected = selected[origin_dates[selected] <= last_origin_date]
+    if selected.size == 0:
+        raise ValueError("no versions match the requested prediction-origin range")
+    n_sel = int(selected.size)
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = output_dir.parent / f".{output_dir.name}.staging-{uuid.uuid4().hex}"
     staging.mkdir()
     try:
-        shape = (n_windows, 1, n, c) if layout == "tokens" else (n_windows, 1, s, t, c)
+        shape = (1, n_sel, n, c) if layout == "tokens" else (1, n_sel, s, t, c)
         features = np.lib.format.open_memmap(staging / "features.npy", mode="w+", dtype=_NUMPY_DTYPES[dtype], shape=shape)
-        history_mask = np.lib.format.open_memmap(staging / "history_mask.npy", mode="w+", dtype=bool, shape=(n_windows, 1, s, t))
-        token_mask = np.lib.format.open_memmap(staging / "token_mask.npy", mode="w+", dtype=bool, shape=(n_windows, 1, n))
-        loader = DataLoader(HistoryWindowDataset(values, mask, origins, history=t), batch_size=batch_size, shuffle=False)
-        cursor = 0
+        input_mask = np.lib.format.open_memmap(staging / "input_mask.npy", mode="w+", dtype=bool, shape=(1, n_sel, s, t))
+        token_mask = np.lib.format.open_memmap(staging / "token_mask.npy", mode="w+", dtype=bool, shape=(1, n_sel, n))
+        step = n_sel if version_chunk_size is None else max(1, int(version_chunk_size))
         with torch.no_grad():
-            for batch in loader:
-                x, x_mask = batch["x"].to(torch_device), batch["x_mask"].to(torch_device)
-                z = module(x, x_mask)  # [B, 1, N, C]
+            for start in range(0, n_sel, step):
+                stop = min(start + step, n_sel)
+                pairs = np.stack([np.zeros(stop - start, dtype=np.int64), selected[start:stop]], axis=1)
+                part = batch.gather_pairs(pairs, targets=False)
+                x, x_mask = part["x"].to(torch_device), part["x_mask"].to(torch_device)
+                z = module(x, x_mask)  # [1, chunk, N, C]
                 if not bool(torch.isfinite(z).all()):
                     raise FloatingPointError("feature extraction produced non-finite values")
                 if layout == "signal_time":
                     z = tokens_to_signal_time(z, s, t)
-                stop = cursor + x.shape[0]
-                features[cursor:stop] = z.cpu().numpy()
-                history_mask[cursor:stop] = x_mask.cpu().numpy()
-                token_mask[cursor:stop] = module.token_mask(x_mask).cpu().numpy()
-                cursor = stop
-        for array in (features, history_mask, token_mask):
+                features[:, start:stop] = z.cpu().numpy()
+                input_mask[:, start:stop] = x_mask.cpu().numpy()
+                token_mask[:, start:stop] = module.token_mask(x_mask).cpu().numpy()
+        for array in (features, input_mask, token_mask):
             array.flush()
-        del features, history_mask, token_mask
+        del features, input_mask, token_mask
+        np.save(staging / "version_id.npy", selected[None, :].astype(np.int64), allow_pickle=False)
+        np.save(staging / "prediction_origin.npy", plan.prediction_origin[selected][None, :], allow_pickle=False)
+        np.save(staging / "input_rows.npy", plan.input_rows[selected][None, :, :], allow_pickle=False)
+        np.save(staging / "input_visible.npy", plan.input_visible[selected][None, :, :], allow_pickle=False)
 
-        _write_csv(
-            staging / "windows.csv",
-            [
-                "window_index",
-                "origin_index",
-                "origin_date",
-                "history_first_date",
-                "history_last_date",
-                "observed_history_elements",
-                "empty_history",
-            ],
-            [
-                [
-                    i,
-                    o,
-                    dataset.date_of(o).isoformat(),
-                    dataset.dates[o - t].isoformat(),
-                    dataset.dates[o - 1].isoformat(),
-                    int(mask[o - t : o].sum()),
-                    int(empty[o]),
-                ]
-                for i, o in enumerate(origins)
-            ],
-        )
+        rows = version_rows(plan, timeline.stats)
+        table = [rows[int(v)] for v in selected]
+        _write_csv(staging / "versions.csv", ["output_position", *table[0].keys()],
+                   [[i, *record.values()] for i, record in enumerate(table)])
         _write_csv(
             staging / "signals.csv",
             ["signal_index", *FEATURE_COLUMNS[1:]],
@@ -159,35 +154,43 @@ def extract_features(
         )
         _write_csv(
             staging / "tokens.csv",
-            ["token_index", "history_offset_t", "days_before_origin", "signal_index", "feature_id"],
-            [[ti * s + si, ti, t - ti, si, dataset.features[si].feature_id] for ti in range(t) for si in range(s)],
+            ["token_index", "slot_t", "signal_index", "feature_id"],
+            [[ti * s + si, ti, si, dataset.features[si].feature_id] for ti in range(t) for si in range(s)],
         )
-        payload_files = ["features.npy", "history_mask.npy", "token_mask.npy", "windows.csv", "signals.csv", "tokens.csv"]
+        payload_files = [
+            "features.npy", "input_mask.npy", "token_mask.npy", "version_id.npy", "prediction_origin.npy",
+            "input_rows.npy", "input_visible.npy", "versions.csv", "signals.csv", "tokens.csv",
+        ]
+        empty = int(timeline.stats.empty_history[selected].sum())
         manifest = {
             "format": EXTRACTION_FORMAT,
             "created_utc": utc_now(),
             "library_version": __version__,
-            "semantics": WINDOW_CONTEXT_NOTE,
+            "semantics": VERSION_CONTEXT_NOTE,
             "layout": layout,
             "features_shape": list(shape),
-            "features_axes": ["window", "version", "token", "latent"]
+            "features_axes": ["batch", "version", "token", "latent"]
             if layout == "tokens"
-            else ["window", "version", "signal", "history_offset", "latent"],
+            else ["batch", "version", "signal", "slot", "latent"],
             "features_dtype": str(np.dtype(_NUMPY_DTYPES[dtype])),
             "token_order": TOKEN_ORDER,
-            "history_T": t,
-            "signal_S": s,
-            "tokens_N": n,
-            "latent_C": c,
-            "windows": n_windows,
-            "window_selection": {
-                "stride": stride,
-                "first_origin_date": None if first_origin_date is None else first_origin_date.isoformat(),
-                "last_origin_date": None if last_origin_date is None else last_origin_date.isoformat(),
-                "skip_empty_histories": skip_empty_histories,
-                "empty_history_windows_included": sum(empty[o] for o in origins),
-                "origin_definition": "origin o = first day after the history window; history = days [o-T, o)",
+            "T_context_slots": t,
+            "S_signals": s,
+            "N_tokens": n,
+            "C_latent": c,
+            "version_policy": version_policy,
+            "version_plan": {
+                "V_derived": plan.V,
+                "versions_extracted": n_sel,
+                "empty_history_versions_extracted": empty,
+                "plan_fingerprint": plan.fingerprint(),
+                "selection": {
+                    "first_origin_date": None if first_origin_date is None else first_origin_date.isoformat(),
+                    "last_origin_date": None if last_origin_date is None else last_origin_date.isoformat(),
+                    "note": "filters select whole versions; version IDs are never renumbered",
+                },
             },
+            "version_chunk_size": version_chunk_size,
             "export": {
                 "path": info["export_path"],
                 "sha256": info["export_sha256"],

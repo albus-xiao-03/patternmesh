@@ -1,10 +1,16 @@
-"""Explicit run configuration files (JSON or TOML).
+"""Explicit run configuration files (JSON or TOML), format ``run_config.v2``.
 
-Every run parameter — architecture, window stride, split boundaries, optimizer
-settings, device, dtype, seed and dataset path — is an explicit value; missing
-keys are errors rather than silent defaults. ``model.signal`` may be the string
-``"infer"``: S is then taken from the dataset's ``features.csv`` and the resolved
-value is recorded. An explicit integer is validated against the dataset.
+Every run parameter — architecture, version schedule, split boundaries,
+optimizer settings, execution chunking, device, dtype, seed and dataset path —
+is an explicit value; missing keys are errors rather than silent defaults.
+``model.signal`` may be the string ``"infer"``: S is then taken from the
+dataset's ``features.csv`` and the resolved value is recorded.
+
+There is no version count, window stride or window batch size: ``V`` is derived
+by the version planner from the timeline, ``P`` and ``versions.schedule``. While
+no schedule has been confirmed by the user, a configuration must set
+``versions.acknowledge_unconfirmed_schedule: true`` to use one.
+``execution.version_chunk_size`` only bounds memory.
 
 Relative paths inside a configuration file resolve against the file's directory.
 """
@@ -23,11 +29,14 @@ from typing import Any
 import torch
 
 from .config import NetworkConfig, positive_int
+from .splits import SplitSpec
 from .synthetic import SyntheticSpec
-from .windows import SplitSpec
+from .versions import SchedulePolicy
 
 __all__ = [
+    "LEGACY_RUN_CONFIG_FORMATS",
     "RUN_CONFIG_FORMAT",
+    "ExecutionConfig",
     "OptimizerConfig",
     "RunConfig",
     "RuntimeConfig",
@@ -36,7 +45,8 @@ __all__ = [
     "run_config_from_dict",
 ]
 
-RUN_CONFIG_FORMAT = "patternmash_network.run_config.v1"
+RUN_CONFIG_FORMAT = "patternmash_network.run_config.v2"
+LEGACY_RUN_CONFIG_FORMATS = ("patternmash_network.run_config.v1",)
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
 
@@ -123,27 +133,28 @@ class OptimizerConfig:
 
 @dataclass(frozen=True)
 class TrainingConfig:
+    """One optimizer update per epoch covers every training-eligible version of the timeline."""
+
     epochs: int
-    batch_size: int
-    eval_batch_size: int
-    shuffle: bool
     max_steps: int | None
+    eval_interval: int
     grad_clip_norm: float | None
     optimizer: OptimizerConfig
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TrainingConfig:
-        _keys(
-            "training",
-            data,
-            ("epochs", "batch_size", "eval_batch_size", "shuffle", "max_steps", "grad_clip_norm", "optimizer"),
-        )
+        if isinstance(data, Mapping):
+            obsolete = sorted({"batch_size", "eval_batch_size", "shuffle"} & set(data))
+            if obsolete:
+                raise ValueError(
+                    f"training: {obsolete} belonged to the superseded window loader (one window per batch item); "
+                    "a logical update now covers every version of the timeline - remove them"
+                )
+        _keys("training", data, ("epochs", "max_steps", "eval_interval", "grad_clip_norm", "optimizer"))
         return cls(
             epochs=positive_int("training.epochs", data["epochs"]),
-            batch_size=positive_int("training.batch_size", data["batch_size"]),
-            eval_batch_size=positive_int("training.eval_batch_size", data["eval_batch_size"]),
-            shuffle=_bool("training.shuffle", data["shuffle"]),
             max_steps=None if data["max_steps"] is None else positive_int("training.max_steps", data["max_steps"]),
+            eval_interval=positive_int("training.eval_interval", data["eval_interval"]),
             grad_clip_norm=None
             if data["grad_clip_norm"] is None
             else _real("training.grad_clip_norm", data["grad_clip_norm"], minimum=0.0, strict=True),
@@ -153,13 +164,27 @@ class TrainingConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "epochs": self.epochs,
-            "batch_size": self.batch_size,
-            "eval_batch_size": self.eval_batch_size,
-            "shuffle": self.shuffle,
             "max_steps": self.max_steps,
+            "eval_interval": self.eval_interval,
             "grad_clip_norm": self.grad_clip_norm,
             "optimizer": self.optimizer.to_dict(),
         }
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    """Execution memory control only: never changes V, masks, targets or the update meaning."""
+
+    version_chunk_size: int | None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionConfig:
+        _keys("execution", data, ("version_chunk_size",))
+        size = data["version_chunk_size"]
+        return cls(version_chunk_size=None if size is None else positive_int("execution.version_chunk_size", size))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"version_chunk_size": self.version_chunk_size}
 
 
 @dataclass(frozen=True)
@@ -209,9 +234,11 @@ class RunConfig:
     description: str
     dataset_path: Path | None
     model: dict[str, Any]
-    stride: int
+    schedule: SchedulePolicy
+    acknowledge_unconfirmed_schedule: bool
     splits: SplitSpec
     training: TrainingConfig
+    execution: ExecutionConfig
     runtime: RuntimeConfig
     synthetic_data: SyntheticSpec | None = None
     source_path: Path | None = None
@@ -236,9 +263,13 @@ class RunConfig:
             "description": self.description,
             "dataset": {"path": None if path is None else str(path)},
             "model": network.to_dict() if network is not None else self.model,
-            "windows": {"stride": self.stride},
+            "versions": {
+                "schedule": self.schedule.to_dict(),
+                "acknowledge_unconfirmed_schedule": self.acknowledge_unconfirmed_schedule,
+            },
             "splits": self.splits.to_dict(),
             "training": self.training.to_dict(),
+            "execution": self.execution.to_dict(),
             "runtime": self.runtime.to_dict(),
         }
         if self.synthetic_data is not None:
@@ -246,11 +277,31 @@ class RunConfig:
         return out
 
 
+def _versions(data: Any) -> tuple[SchedulePolicy, bool]:
+    _keys("versions", data, ("schedule", "acknowledge_unconfirmed_schedule"))
+    policy = SchedulePolicy.from_dict(data["schedule"])
+    acknowledged = _bool("versions.acknowledge_unconfirmed_schedule", data["acknowledge_unconfirmed_schedule"])
+    if not policy.confirmed and not acknowledged:
+        raise ValueError(
+            f"versions.schedule [{policy.describe()}] is {policy.status}. The exact scheduling rule has not been "
+            "confirmed; set versions.acknowledge_unconfirmed_schedule to true to run with this explicit candidate "
+            "(it is recorded as unconfirmed in every output)"
+        )
+    return policy, acknowledged
+
+
 def run_config_from_dict(data: Mapping[str, Any], *, base_dir: Path | None = None, source: Path | None = None) -> RunConfig:
+    if isinstance(data, Mapping) and data.get("format") in LEGACY_RUN_CONFIG_FORMATS:
+        raise ValueError(
+            f"{data['format']!r} configurations describe the superseded window loader (windows.stride, one window "
+            f"per batch item, V=1). Convert to {RUN_CONFIG_FORMAT!r}: replace 'windows' by 'versions' "
+            "{schedule, acknowledge_unconfirmed_schedule}, drop training.batch_size/eval_batch_size/shuffle, add "
+            "training.eval_interval and execution.version_chunk_size"
+        )
     _keys(
         "run configuration",
         data,
-        ("format", "description", "dataset", "model", "windows", "splits", "training", "runtime"),
+        ("format", "description", "dataset", "model", "versions", "splits", "training", "execution", "runtime"),
         ("synthetic_data",),
     )
     if data["format"] != RUN_CONFIG_FORMAT:
@@ -274,14 +325,16 @@ def run_config_from_dict(data: Mapping[str, Any], *, base_dir: Path | None = Non
         NetworkConfig.from_dict(model)  # validate now
     else:
         NetworkConfig.from_dict({**model, "signal": 1})  # validate everything except S
-    _keys("windows", data["windows"], ("stride",))
+    schedule, acknowledged = _versions(data["versions"])
     return RunConfig(
         description=data["description"],
         dataset_path=dataset_path,
         model=model,
-        stride=positive_int("windows.stride", data["windows"]["stride"]),
+        schedule=schedule,
+        acknowledge_unconfirmed_schedule=acknowledged,
         splits=SplitSpec.from_dict(data["splits"]),
         training=TrainingConfig.from_dict(data["training"]),
+        execution=ExecutionConfig.from_dict(data["execution"]),
         runtime=RuntimeConfig.from_dict(data["runtime"]),
         synthetic_data=None if data.get("synthetic_data") is None else SyntheticSpec.from_dict(data["synthetic_data"]),
         source_path=source,

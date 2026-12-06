@@ -2,8 +2,9 @@
 
 ``FeatureConfig``, ``PredictionConfig`` and ``NetworkConfig`` carry exactly the
 fields named in the specification. ``d_p`` belongs only to ``PredictionConfig``.
-Activation fields hold callables; names and ``{"name", "args"}`` mappings are
-resolved through :mod:`patternmash_network.activations`.
+Activation fields hold named registry activations; names, ``{"name", "args"}``
+mappings and standard torch activations are resolved through
+:mod:`patternmash_network.activations` (custom callables are rejected).
 """
 
 from __future__ import annotations

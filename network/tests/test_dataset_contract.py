@@ -11,12 +11,12 @@ import json
 import numpy as np
 import pytest
 import torch
-from conftest import FIXTURE_SPEC, edit_manifest, rehash, write_payload
-from torch.utils.data import DataLoader
+from conftest import CANDIDATE, FIXTURE_SPEC, edit_manifest, fixture_net, rehash, write_payload
 
 from patternmash_network.dataset import DatasetContractError, load_dataset
 from patternmash_network.synthetic import synthetic_payload
-from patternmash_network.windows import ForecastWindowDataset, to_model_tensors
+from patternmash_network.training import build_timeline
+from patternmash_network.versions import VersionBatch, to_model_tensors
 
 
 def _rewrite_csv(path, mutate_rows):
@@ -61,9 +61,10 @@ def test_genuine_zero_and_missing_values(tmp_path, payload):
     data = load_dataset(path)
     assert data.mask[20, 1] and data.observations[20, 1] == 0.0
     assert not data.mask[21, 2] and data.observations[21, 2] == 0.0
-    values, flags = to_model_tensors(data.observations, data.mask, torch.float32)
-    item = ForecastWindowDataset(values, flags, [22], history=5, horizon=2)[0]
-    # history covers days 17..21 -> day 20 is offset 3, day 21 offset 4
+    timeline = build_timeline(data, fixture_net(), CANDIDATE, None, torch.float32)
+    v = int(np.nonzero(timeline.plan.prediction_origin == 22)[0][0])
+    item = timeline.tensors([v])
+    # the context covers days 17..21 -> day 20 is slot 3, day 21 slot 4
     assert item["x"][0, 1, 3] == 0.0 and bool(item["x_mask"][0, 1, 3])
     assert item["x"][0, 2, 4] == 0.0 and not bool(item["x_mask"][0, 2, 4])
 
@@ -309,23 +310,22 @@ def test_provenance_for_unobserved_cell_is_reported(synthetic_dataset):
     assert any("mask=False" in w for w in data.warnings)
 
 
-# --------------------------------------------------------------------------- items/batches
-def test_item_and_batch_shapes(synthetic_dataset):
+# --------------------------------------------------------------------------- versions/batches
+def test_version_tensor_and_batch_shapes(synthetic_dataset):
     data = load_dataset(synthetic_dataset)
-    values, flags = to_model_tensors(data.observations, data.mask, torch.float32)
-    dataset = ForecastWindowDataset(values, flags, list(range(5, 25)), history=5, horizon=2)
-    item = dataset[0]
-    assert item["x"].shape == (1, 3, 5) and item["x_mask"].shape == (1, 3, 5)
-    assert item["y"].shape == (1, 3, 2) and item["y_mask"].shape == (1, 3, 2)
-    assert item["x"].dtype == torch.float32 and item["x_mask"].dtype == torch.bool
-    batch = next(iter(DataLoader(dataset, batch_size=8)))
-    assert batch["x"].shape == (8, 1, 3, 5) and batch["x_mask"].shape == (8, 1, 3, 5)
-    assert batch["y"].shape == (8, 1, 3, 2) and batch["y_mask"].shape == (8, 1, 3, 2)
+    timeline = build_timeline(data, fixture_net(), CANDIDATE, None, torch.float32)
+    batch = VersionBatch([timeline]).materialize(0, 8)
+    assert batch["x"].shape == (1, 8, 3, 5) and batch["x_mask"].shape == (1, 8, 3, 5)
+    assert batch["y"].shape == (1, 8, 3, 2) and batch["y_mask"].shape == (1, 8, 3, 2)
+    assert batch["x"].dtype == torch.float32 and batch["x_mask"].dtype == torch.bool
     assert batch["y_mask"].dtype == torch.bool
-    # history = X[o-T:o].T, target = X[o:o+P].T
-    o = 5
-    np.testing.assert_array_equal(item["x"][0].numpy(), data.observations[o - 5 : o].T.astype(np.float32))
-    np.testing.assert_array_equal(item["y_mask"][0].numpy(), data.mask[o : o + 2].T)
+    # The version with prediction origin o sees rows o-5..o-1 and predicts rows o, o+1.
+    v = 4
+    o = int(timeline.plan.prediction_origin[v])
+    assert o == 5
+    np.testing.assert_array_equal(batch["x"][0, v].numpy(), data.observations[o - 5 : o].T.astype(np.float32))
+    np.testing.assert_array_equal(batch["x_mask"][0, v].numpy(), data.mask[o - 5 : o].T)
+    np.testing.assert_array_equal(batch["y_mask"][0, v].numpy(), data.mask[o : o + 2].T)
 
 
 def test_fixture_spec_matches_contract(tmp_path):

@@ -1,12 +1,12 @@
 {
-  "format": "patternmash_network.run_config.v1",
-  "description": "Bounded real-data COMPATIBILITY DRY RUN only (validate-data --dry-run). S is inferred from the generation's features.csv. The architecture values, partitions and batch sizes are explicit, untuned wiring-check choices - no original settings were supplied and none are implied. The dry run never trains: the training section is required by the schema but only its batch_size is used.",
+  "format": "patternmash_network.run_config.v2",
+  "description": "Bounded real-data COMPATIBILITY DRY RUN and version-plan inspection only (validate-data --dry-run, inspect-versions). S is inferred from the generation's features.csv. T = d_model = 90 is the intended real context length; the remaining architecture values and the partitions are explicit, untuned wiring-check choices - no original settings were supplied and none are implied. versions.schedule is ONE explicit candidate of the still-UNCONFIRMED scheduling rule (acknowledged); V is derived from the timeline. The dry run never trains: the training section is required by the schema but unused. execution.version_chunk_size = 1 bounds memory only (N = 90 * S tokens per version).",
   "dataset": {
     "path": null
   },
   "model": {
     "signal": "infer",
-    "d_model": 7,
+    "d_model": 90,
     "feature": {
       "k": 3,
       "f": 4,
@@ -22,8 +22,14 @@
       "fc_combine_activation": "identity"
     }
   },
-  "windows": {
-    "stride": 1
+  "versions": {
+    "schedule": {
+      "first_prediction_origin": "day_1",
+      "origin_step": "daily",
+      "context_placement": "ending_at_cutoff",
+      "incomplete_final_interval": "drop"
+    },
+    "acknowledge_unconfirmed_schedule": true
   },
   "splits": {
     "train": {"first_target_date": "2023-01-01", "last_target_date": "2025-12-31"},
@@ -32,10 +38,8 @@
   },
   "training": {
     "epochs": 1,
-    "batch_size": 4,
-    "eval_batch_size": 8,
-    "shuffle": false,
     "max_steps": 1,
+    "eval_interval": 1,
     "grad_clip_norm": null,
     "optimizer": {
       "name": "adamw",
@@ -44,6 +48,9 @@
       "betas": [0.9, 0.999],
       "eps": 1e-08
     }
+  },
+  "execution": {
+    "version_chunk_size": 1
   },
   "runtime": {
     "device": "cpu",

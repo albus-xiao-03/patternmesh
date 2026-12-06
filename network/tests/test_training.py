@@ -1,52 +1,85 @@
-"""Specification section 8, items 10-13: future masks and missing targets, empty-target
-steps, gradient flow, leakage, chronological partitions and metric aggregation."""
+"""Training objective and logical updates over versions.
+
+Acceptance items 8 (both subnets receive gradients; empty-target updates leave
+parameters unchanged), 9 (chunked == unchunked outputs, loss and gradients with
+unequal valid-target counts) and 10 (held-out targets never contribute training
+gradients), plus metric aggregation and the training run itself.
+"""
 
 from __future__ import annotations
 
 import copy
-import dataclasses
 import datetime as dt
+import json
 
 import numpy as np
 import pytest
 import torch
-from conftest import fixture_net, small_run_config, write_payload
-from torch.utils.data import DataLoader
+from conftest import CANDIDATE, fixture_net, make_timeline, random_series, small_run_config
 
 from patternmash_network import PatternMashNetwork
+from patternmash_network.checkpoint import load_checkpoint
 from patternmash_network.dataset import load_dataset
+from patternmash_network.splits import DateRange, SplitSpec
 from patternmash_network.training import (
     EvaluationResult,
+    build_timeline,
     evaluate,
     masked_mse,
     run_training,
-    train_step,
+    train_update,
 )
-from patternmash_network.windows import (
-    DateRange,
-    ForecastWindowDataset,
-    SplitSpec,
-    plan_windows,
-    to_model_tensors,
-)
+from patternmash_network.versions import VersionBatch
 
 
-def _batch(b=4, s=3, t=5, p=2, seed=0, y_mask=None):
+def _tensors(b=4, v=3, s=3, t=5, p=2, seed=0, y_mask=None):
     g = torch.Generator().manual_seed(seed)
-    x = torch.randn(b, 1, s, t, generator=g)
-    x_mask = torch.rand(b, 1, s, t, generator=g) > 0.3
+    x = torch.randn(b, v, s, t, generator=g)
+    x_mask = torch.rand(b, v, s, t, generator=g) > 0.3
     x_mask[:, :, 0, 0] = True
-    y = torch.randn(b, 1, s, p, generator=g)
+    y = torch.randn(b, v, s, p, generator=g)
     if y_mask is None:
-        y_mask = torch.rand(b, 1, s, p, generator=g) > 0.4
-    return {"x": torch.where(x_mask, x, 0.0), "x_mask": x_mask, "y": y, "y_mask": y_mask, "origin": torch.arange(b)}
+        y_mask = torch.rand(b, v, s, p, generator=g) > 0.4
+    return {"x": torch.where(x_mask, x, 0.0), "x_mask": x_mask, "y": y, "y_mask": y_mask}
 
 
-# --------------------------------------------------------------------------- item 10
-def test_loss_uses_only_observed_future_targets():
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net())
-    batch = _batch()
+def _splits(train_last: str = "2024-01-20", val_last: str = "2024-02-05", test_last: str = "2024-02-29") -> SplitSpec:
+    day = dt.date.fromisoformat
+    return SplitSpec(
+        train=DateRange(dt.date(2024, 1, 1), day(train_last)),
+        validation=DateRange(day(train_last) + dt.timedelta(days=1), day(val_last)),
+        test=DateRange(day(val_last) + dt.timedelta(days=1), day(test_last)),
+    )
+
+
+def _batch(rng, days=(40, 33), signals=3, observe=0.6, splits=None):
+    splits = splits or _splits()
+    return VersionBatch(
+        [make_timeline(*random_series(rng, d, signals, observe), T=5, P=2, splits=splits) for d in days]
+    )
+
+
+class RecordingSGD(torch.optim.SGD):
+    """Plain SGD that records the gradients it is stepped with."""
+
+    def __init__(self, params, lr=0.1):
+        super().__init__(params, lr=lr)
+        self.recorded: list[list[torch.Tensor]] = []
+
+    def step(self, closure=None):
+        self.recorded.append([p.grad.detach().clone() for group in self.param_groups for p in group["params"]])
+        return super().step(closure)
+
+
+def _model(seed=0):
+    torch.manual_seed(seed)
+    return PatternMashNetwork(fixture_net()).double()
+
+
+# --------------------------------------------------------------------------- objective
+def test_loss_uses_only_valid_targets():
+    model = _model().float()
+    batch = _tensors()
     valid = batch["y_mask"]
     y_hat = model(batch["x"], batch["x_mask"])
     loss, n = masked_mse(y_hat, batch["y"], valid)
@@ -56,12 +89,10 @@ def test_loss_uses_only_observed_future_targets():
 
 
 def test_missing_target_storage_contributes_no_loss_or_gradient():
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net())
-    batch = _batch()
+    model = _model().float()
+    batch = _tensors()
     valid = batch["y_mask"]
-    grads = []
-    losses = []
+    grads, losses = [], []
     for fill in (0.0, float("nan"), 1e30):
         model.zero_grad(set_to_none=True)
         y = torch.where(valid, batch["y"], torch.full_like(batch["y"], fill))
@@ -75,52 +106,24 @@ def test_missing_target_storage_contributes_no_loss_or_gradient():
         assert all(torch.equal(a, b) for a, b in zip(grads[0], g_other, strict=True))
 
 
-def test_target_mask_is_separate_from_history_mask():
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net())
-    batch = _batch()
-    batch["x_mask"][:] = True  # history fully observed
+def test_target_mask_is_separate_from_input_mask():
+    model = _model().float()
+    batch = _tensors()
+    batch["x_mask"][:] = True  # inputs fully observed
     batch["x"] = torch.randn_like(batch["x"])
     y_mask = torch.zeros_like(batch["y_mask"])
-    y_mask[0, 0, 1, 1] = True  # exactly one observed target
+    y_mask[0, 2, 1, 1] = True  # exactly one observed target, in the third version
     y_hat = model(batch["x"], batch["x_mask"])
     loss, n = masked_mse(y_hat, batch["y"], y_mask)
     assert n == 1
-    torch.testing.assert_close(loss, (y_hat[0, 0, 1, 1] - batch["y"][0, 0, 1, 1]) ** 2)
-
-
-def test_empty_target_batch_skips_optimizer_including_weight_decay():
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net())
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.5)
-    empty = _batch(y_mask=torch.zeros(4, 1, 3, 2, dtype=torch.bool))
-    empty["y"][:] = float("nan")  # missing storage may hold anything
-
-    initial = copy.deepcopy(model.state_dict())
-    result = train_step(model, optimizer, empty)
-    assert result.skipped and result.n_targets == 0 and result.loss is None
-    assert all(torch.equal(initial[k], model.state_dict()[k]) for k in initial)
-    assert len(optimizer.state) == 0  # optimizer never stepped
-
-    # Positive control: an observed target does update the parameters ...
-    result = train_step(model, optimizer, _batch())
-    assert not result.skipped and result.n_targets > 0
-    assert any(not torch.equal(initial[k], model.state_dict()[k]) for k in initial)
-    # ... and leaves gradients/moments behind, so any optimizer call (even pure weight
-    # decay on stale gradients) during a later empty-target batch would be visible.
-    before = copy.deepcopy(model.state_dict())
-    steps_before = [int(state["step"]) for state in optimizer.state.values()]
-    result = train_step(model, optimizer, empty)
-    assert result.skipped
-    assert all(torch.equal(before[k], model.state_dict()[k]) for k in before)
-    assert [int(state["step"]) for state in optimizer.state.values()] == steps_before
+    torch.testing.assert_close(loss, (y_hat[0, 2, 1, 1] - batch["y"][0, 2, 1, 1]) ** 2)
 
 
 def test_nonfinite_predictions_or_targets_are_rejected():
-    y_hat = torch.zeros(1, 1, 3, 2)
-    y = torch.zeros(1, 1, 3, 2)
-    mask = torch.ones(1, 1, 3, 2, dtype=torch.bool)
-    y[0, 0, 0, 0] = float("inf")
+    y_hat = torch.zeros(1, 2, 3, 2)
+    y = torch.zeros(1, 2, 3, 2)
+    mask = torch.ones(1, 2, 3, 2, dtype=torch.bool)
+    y[0, 1, 0, 0] = float("inf")
     with pytest.raises(ValueError, match="observed targets"):
         masked_mse(y_hat, y, mask)
     y_hat[0, 0, 2, 1] = float("nan")
@@ -128,11 +131,28 @@ def test_nonfinite_predictions_or_targets_are_rejected():
         masked_mse(y_hat, torch.zeros_like(y), mask)
 
 
-# --------------------------------------------------------------------------- item 11
+def test_update_loss_is_global_sum_over_count_of_valid_entries(rng):
+    batch = _batch(rng)
+    model = _model()
+    expected_model = copy.deepcopy(model)
+    result = train_update(model, RecordingSGD(model.parameters()), batch, partition="train")
+    full = batch.materialize()
+    sse, count = 0.0, 0
+    with torch.no_grad():
+        y_hat = expected_model(full["x"], full["x_mask"])
+    for b, item in enumerate(batch.items):
+        slots = torch.from_numpy(item.target_slot_validity("train"))  # [V_b, P]
+        valid = full["y_mask"][b, : item.V] & slots[:, None, :]
+        sse += float(((y_hat[b, : item.V] - full["y"][b, : item.V])[valid] ** 2).sum())
+        count += int(valid.sum())
+    assert result.n_targets == count > 0
+    assert result.loss == pytest.approx(sse / count, rel=1e-12)
+
+
+# --------------------------------------------------------------------------- item 8
 def test_gradient_flows_through_both_subnets():
-    torch.manual_seed(4)
-    model = PatternMashNetwork(fixture_net())
-    batch = _batch(b=6, y_mask=torch.ones(6, 1, 3, 2, dtype=torch.bool))
+    model = _model(4).float()
+    batch = _tensors(b=6, y_mask=torch.ones(6, 3, 3, 2, dtype=torch.bool))
     batch["x_mask"][:] = True
     batch["x"] = torch.randn_like(batch["x"]) * 2
     loss, _ = masked_mse(model(batch["x"], batch["x_mask"]), batch["y"], batch["y_mask"])
@@ -143,161 +163,209 @@ def test_gradient_flows_through_both_subnets():
         assert float(param.grad.abs().sum()) > 0, f"no gradient reaches {name}"
 
 
-# --------------------------------------------------------------------------- item 12
-def test_future_perturbations_do_not_change_predictions(synthetic_dataset):
-    data = load_dataset(synthetic_dataset)
-    values, flags = to_model_tensors(data.observations, data.mask, torch.float32)
-    origin = 60
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net()).eval()
-    item = ForecastWindowDataset(values, flags, [origin], history=5, horizon=2)[0]
-    future_values = values.clone()
-    future_mask = flags.clone()
-    future_values[origin:] = torch.randn_like(future_values[origin:]) * 1000
-    future_mask[origin:] = torch.rand_like(future_values[origin:]) > 0.5
-    future_values = torch.where(future_mask, future_values, 0.0)
-    perturbed = ForecastWindowDataset(future_values, future_mask, [origin], history=5, horizon=2)[0]
-    assert torch.equal(item["x"], perturbed["x"]) and torch.equal(item["x_mask"], perturbed["x_mask"])
-    assert not torch.equal(item["y"], perturbed["y"])
+def test_empty_target_update_skips_optimizer_including_weight_decay(rng):
+    values, mask = random_series(rng, 40, 3)
+    empty_values, empty_mask = values.copy(), mask.copy()
+    empty_mask[:20] = False  # no observed target inside the training range (2024-01-01..20)
+    empty_values[:20] = np.nan  # missing storage may hold anything at the tensor boundary
+    empty = VersionBatch([make_timeline(empty_values, empty_mask, T=5, P=2, splits=_splits())])
+    assert empty.items[0].valid_target_counts("train").sum() == 0
+    full = VersionBatch([make_timeline(values, mask, T=5, P=2, splits=_splits())])
+
+    model = _model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.5)
+    initial = copy.deepcopy(model.state_dict())
+    result = train_update(model, optimizer, empty, partition="train")
+    assert result.skipped and result.n_targets == 0 and result.loss is None
+    assert all(torch.equal(initial[k], model.state_dict()[k]) for k in initial)
+    assert len(optimizer.state) == 0
+
+    result = train_update(model, optimizer, full, partition="train")  # positive control
+    assert not result.skipped and result.n_targets > 0
+    assert any(not torch.equal(initial[k], model.state_dict()[k]) for k in initial)
+    before = copy.deepcopy(model.state_dict())
+    steps_before = [int(state["step"]) for state in optimizer.state.values()]
+    assert train_update(model, optimizer, empty, partition="train").skipped  # stale gradients exist now
+    assert all(torch.equal(before[k], model.state_dict()[k]) for k in before)
+    assert [int(state["step"]) for state in optimizer.state.values()] == steps_before
+
+
+def test_empty_versions_do_not_enter_updates_but_keep_their_ids(rng):
+    values, mask = random_series(rng, 40, 3)
+    values[:6], mask[:6] = 0.0, False
+    timeline = make_timeline(values, mask, T=5, P=2, splits=_splits())
+    empty = np.nonzero(timeline.stats.empty_history)[0]
+    assert empty.size > 0 and timeline.valid_target_counts("train")[empty].sum() == 0
+    model = _model()
+    result = train_update(model, RecordingSGD(model.parameters()), VersionBatch([timeline]), partition="train")
+    eligible = timeline.assignment.versions_in("train") & timeline.stats.history_eligible
+    assert result.pairs_executed == int((eligible & (timeline.valid_target_counts("train") > 0)).sum())
+    np.testing.assert_array_equal(timeline.plan.version_ids, np.arange(timeline.V))
+
+
+# --------------------------------------------------------------------------- item 9
+@pytest.mark.parametrize("clip", [None, 0.05])
+def test_chunked_and_unchunked_updates_agree_with_unequal_valid_counts(rng, clip):
+    batch = _batch(rng, days=(41, 29), observe=0.5)
+    counts = np.concatenate([item.valid_target_counts("train") for item in batch.items])
+    assert len(set(counts[counts > 0].tolist())) > 2  # unequal valid-target counts per version
+    reference_model = _model(7)
+    results, grads, params = [], [], []
+    for chunk in (None, 1, 3, 8):
+        model = copy.deepcopy(reference_model)
+        optimizer = RecordingSGD(model.parameters(), lr=0.05)
+        results.append(train_update(model, optimizer, batch, partition="train", version_chunk_size=chunk, grad_clip_norm=clip))
+        assert len(optimizer.recorded) == 1  # one optimizer step per logical update, whatever the chunking
+        grads.append(optimizer.recorded[0])
+        params.append([p.detach().clone() for p in model.parameters()])
+    assert results[1].chunks == results[0].pairs_executed and results[0].chunks == 1
+    for result, grad, param in zip(results[1:], grads[1:], params[1:], strict=True):
+        assert result.n_targets == results[0].n_targets
+        assert result.loss == pytest.approx(results[0].loss, rel=1e-12)
+        for a, b in zip(grads[0], grad, strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-13)
+        for a, b in zip(params[0], param, strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-10, atol=1e-13)
+    if clip is not None:
+        norm = torch.sqrt(sum(g.square().sum() for g in grads[0]))
+        # clip_grad_norm_ scales by clip / (norm + 1e-6): the accumulated gradient was clipped.
+        assert float(norm) == pytest.approx(clip, rel=1e-5)
+
+
+def test_chunked_evaluation_sums_agree(rng):
+    batch = _batch(rng, days=(41, 29), observe=0.5)
+    model = _model(2)
+    reports = [evaluate(model, batch, "train", version_chunk_size=c) for c in (None, 1, 4)]
+    for other in reports[1:]:
+        np.testing.assert_array_equal(other.count, reports[0].count)
+        np.testing.assert_allclose(other.sse, reports[0].sse, rtol=1e-12)
+        np.testing.assert_allclose(other.sae, reports[0].sae, rtol=1e-12)
+        assert other.n_versions == reports[0].n_versions
+
+
+def test_chunked_execution_outputs_equal_unchunked_outputs(rng):
+    """Z and Y_hat of every (b, v) pair do not depend on how pairs are grouped into chunks."""
+    batch = _batch(rng, days=(41, 29), observe=0.5)
+    model = _model(3).eval()
+    pairs = batch.pairs()  # every real pair, including empty-history and unscored versions
+    assert batch.version_counts[0] != batch.version_counts[1]
+    full = batch.gather_pairs(pairs, targets=False)
     with torch.no_grad():
-        a = model(item["x"][None], item["x_mask"][None])
-        b = model(perturbed["x"][None], perturbed["x_mask"][None])
-    assert torch.equal(a, b)
+        z_full = model.feature(full["x"], full["x_mask"])
+        y_full = model.prediction(z_full)
+        for size in (1, 3, 8):
+            z_parts, y_parts = [], []
+            for start in range(0, len(pairs), size):
+                part = batch.gather_pairs(pairs[start:start + size], targets=False)
+                z = model.feature(part["x"], part["x_mask"])
+                z_parts.append(z)
+                y_parts.append(model.prediction(z))
+            torch.testing.assert_close(torch.cat(z_parts, dim=1), z_full, rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(torch.cat(y_parts, dim=1), y_full, rtol=1e-12, atol=1e-12)
+        tensors = batch.materialize(targets=False)  # the public [B, V] layout gives the same outputs
+        z_bv = model.feature(tensors["x"], tensors["x_mask"])
+    for i, (b, v) in enumerate(pairs):
+        torch.testing.assert_close(z_bv[b, v], z_full[0, i], rtol=1e-12, atol=1e-12)
+    assert not z_bv[~tensors["version_valid"]].any()  # collation padding stays exactly zero
 
 
-def test_inputs_never_contain_target_days():
-    days, signals, t, p = 40, 2, 5, 3
-    tagged = torch.arange(days, dtype=torch.float64)[:, None].repeat(1, signals)  # value = day index
-    mask = torch.ones(days, signals, dtype=torch.bool)
-    origins = list(range(t, days - p + 1))
-    dataset = ForecastWindowDataset(tagged, mask, origins, history=t, horizon=p)
-    for i, origin in enumerate(origins):
-        item = dataset[i]
-        assert float(item["x"].max()) == origin - 1 < origin == float(item["y"].min())
-        assert float(item["y"].max()) == origin + p - 1
+# --------------------------------------------------------------------------- item 10
+def test_held_out_targets_never_contribute_training_gradients(rng):
+    values, mask = random_series(rng, 60, 3, observe=0.8)
+    splits = _splits()
+    first_held_out = 20  # row of 2024-01-21, the first validation target date
+    changed = values.copy()
+    changed[first_held_out:][mask[first_held_out:]] += rng.normal(size=int(mask[first_held_out:].sum())) * 50
+    reference_model = _model(5)
+    grads = []
+    evaluations = []
+    for source in (values, changed):
+        batch = VersionBatch([make_timeline(source, mask, T=5, P=2, splits=splits)])
+        model = copy.deepcopy(reference_model)
+        optimizer = RecordingSGD(model.parameters())
+        train_update(model, optimizer, batch, partition="train")
+        grads.append(optimizer.recorded[0])
+        evaluations.append(evaluate(reference_model, batch, "validation").aggregate()["mse"])
+    for a, b in zip(*grads, strict=True):
+        assert torch.equal(a, b)
+    assert evaluations[0] != evaluations[1]  # positive control: the held-out values did change
 
 
-# --------------------------------------------------------------------------- item 13
-def test_chronological_partitions_by_target_date(synthetic_dataset):
-    data = load_dataset(synthetic_dataset)
-    splits = SplitSpec(
-        train=DateRange(dt.date(2024, 1, 1), dt.date(2024, 4, 9)),
-        validation=DateRange(dt.date(2024, 4, 10), dt.date(2024, 5, 9)),
-        test=DateRange(dt.date(2024, 5, 10), dt.date(2024, 6, 8)),
-    )
-    t, p = 5, 2
-    plan = plan_windows(data.mask, data.dates, history=t, horizon=p, stride=1, ranges=splits.partitions())
-    seen = set()
-    for name, part in plan.partitions.items():
-        rng = getattr(splits, name)
-        for origin in part.origins:
-            assert origin not in seen
-            seen.add(origin)
-            history_dates = data.dates[origin - t : origin]
-            target_dates = data.dates[origin : origin + p]
-            assert max(history_dates) < min(target_dates)
-            assert all(rng.contains(d) for d in target_dates)
-    train_targets = max(data.dates[o + p - 1] for o in plan.partitions["train"].origins)
-    val_targets = [data.dates[o] for o in plan.partitions["validation"].origins]
-    test_targets = [data.dates[o] for o in plan.partitions["test"].origins]
-    assert train_targets < min(val_targets) and max(val_targets) < min(test_targets)
-    # Exactly the windows whose 2-day target block straddles a boundary are excluded.
-    assert plan.crossing_partition_boundary == 2
-    total = plan.candidate_windows
-    assigned = sum(part.in_partition for part in plan.partitions.values())
-    assert total == assigned + plan.crossing_partition_boundary + plan.outside_all_partitions
+def test_training_targets_lie_in_the_training_range(rng):
+    timeline = make_timeline(*random_series(rng, 60, 2), T=5, P=2, splits=_splits())
+    slots = timeline.target_slot_validity("train")
+    rows = timeline.plan.target_rows[slots]
+    assert rows.size and timeline.plan.calendar_date(int(rows.max())) <= dt.date(2024, 1, 20)
 
 
-def test_validation_history_may_use_earlier_training_period(synthetic_dataset):
-    data = load_dataset(synthetic_dataset)
-    splits = SplitSpec(
-        train=DateRange(dt.date(2024, 1, 1), dt.date(2024, 4, 9)),
-        validation=DateRange(dt.date(2024, 4, 10), dt.date(2024, 5, 9)),
-        test=None,
-    )
-    plan = plan_windows(data.mask, data.dates, history=5, horizon=2, stride=1, ranges=splits.partitions())
-    first_val = plan.partitions["validation"].origins[0]
-    assert data.dates[first_val - 5] <= dt.date(2024, 4, 9)  # history overlaps the training period
-
-
-def test_skips_are_counted_not_deleted(tmp_path, payload):
-    mask = payload.mask.copy()
-    observations = payload.observations.copy()
-    mask[30:37] = False  # 7 empty days: windows with empty history (T=5) or empty target
-    observations[30:37] = 0.0
-    provenance = [r for r in payload.provenance if not 30 <= r["row_index"] < 37]
-    path = write_payload(tmp_path / "g", dataclasses.replace(payload, observations=observations, mask=mask, provenance=provenance))
-    data = load_dataset(path)
-    assert data.D == 160  # empty days remain in the canonical arrays
-    plan = plan_windows(
-        data.mask, data.dates, history=5, horizon=2, stride=1, ranges=[("all", DateRange(data.dates[0], data.dates[-1]))]
-    )
-    part = plan.partitions["all"]
-    assert part.no_observed_history >= 1 and part.no_observed_target >= 1
-    assert part.usable + part.no_observed_history + part.no_observed_target == part.in_partition
-    for origin in part.origins:
-        assert data.mask[origin - 5 : origin].any() and data.mask[origin : origin + 2].any()
-
-
-def test_stride_and_partition_validation():
-    mask = np.ones((30, 2), dtype=bool)
-    dates = [dt.date(2024, 1, 1) + dt.timedelta(days=i) for i in range(30)]
-    plan = plan_windows(mask, dates, history=4, horizon=1, stride=3, ranges=[("all", DateRange(dates[0], dates[-1]))])
-    assert plan.partitions["all"].origins == list(range(4, 30, 3))
-    with pytest.raises(ValueError, match="chronological"):
-        SplitSpec(train=DateRange(dates[5], dates[10]), validation=DateRange(dates[10], dates[12]), test=None)
-    with pytest.raises(ValueError, match="chronological"):
-        SplitSpec(train=DateRange(dates[5], dates[10]), validation=DateRange(dates[1], dates[3]), test=None)
-
-
-# --------------------------------------------------------------------------- metrics + run
-def test_metrics_aggregate_sse_over_counts_not_batch_means():
+# --------------------------------------------------------------------------- metrics
+def test_metrics_aggregate_sse_over_counts_not_chunk_means():
     result = EvaluationResult(signals=2, horizon=1)
-    # batch 1: 1 observed target with squared error 9; batch 2: 3 observed with squared error 1 each
     y = torch.zeros(1, 1, 2, 1)
     result.update(torch.tensor([[[[3.0], [0.0]]]]), y, torch.tensor([[[[True], [False]]]]))
-    y2 = torch.zeros(3, 1, 2, 1)
-    m2 = torch.zeros(3, 1, 2, 1, dtype=torch.bool)
+    y2 = torch.zeros(1, 3, 2, 1)
+    m2 = torch.zeros(1, 3, 2, 1, dtype=torch.bool)
     m2[:, :, 1] = True
-    result.update(torch.ones(3, 1, 2, 1), y2, m2)
+    result.update(torch.ones(1, 3, 2, 1), y2, m2)
     agg = result.aggregate()
     assert agg["observed_targets"] == 4 and agg["mse"] == pytest.approx(12 / 4)  # not (9 + 1) / 2
+    assert agg["versions"] == 4
     report = result.report(["a", "b"])
     assert report["per_signal"][0]["mse"] == pytest.approx(9.0) and report["per_signal"][0]["observed_targets"] == 1
     assert report["per_signal"][1]["mse"] == pytest.approx(1.0) and report["per_signal"][1]["observed_targets"] == 3
 
 
-def test_evaluate_matches_manual_masked_errors(synthetic_dataset):
+def test_evaluate_matches_manual_per_version_errors(synthetic_dataset):
     data = load_dataset(synthetic_dataset)
-    values, flags = to_model_tensors(data.observations, data.mask, torch.float64)
-    torch.manual_seed(0)
-    model = PatternMashNetwork(fixture_net()).double()
-    origins = list(range(5, 60))
-    loader = DataLoader(ForecastWindowDataset(values, flags, origins, history=5, horizon=2), batch_size=7)
-    result = evaluate(model, loader)
-    sse, n = 0.0, 0
+    net = fixture_net()
+    timeline = build_timeline(data, net, CANDIDATE, None, torch.float64)
+    model = _model()
+    result = evaluate(model, VersionBatch([timeline]), None, version_chunk_size=17)
+    values, mask = data.observations, data.mask
+    sse = np.zeros(3)
+    count = np.zeros(3, dtype=np.int64)
     with torch.no_grad():
-        for o in origins:
-            x = values[o - 5 : o].T[None, None]
-            xm = flags[o - 5 : o].T[None, None]
-            y_hat = model(x, xm)[0, 0]
-            y, ym = values[o : o + 2].T, flags[o : o + 2].T
-            sse += float(((y_hat - y)[ym] ** 2).sum())
-            n += int(ym.sum())
-    assert result.aggregate()["observed_targets"] == n
-    assert result.aggregate()["mse"] == pytest.approx(sse / n, rel=1e-12)
+        for v in range(timeline.V):
+            o = int(timeline.plan.prediction_origin[v])
+            rows = np.arange(o - 5, o)
+            ok = rows >= 0
+            x = np.zeros((3, 5))
+            xm = np.zeros((3, 5), dtype=bool)
+            x[:, ok] = np.where(mask[rows[ok]], values[rows[ok]], 0.0).T
+            xm[:, ok] = mask[rows[ok]].T
+            if not xm.any():
+                continue  # empty-history versions are not scored
+            y_hat = model(torch.from_numpy(x)[None, None], torch.from_numpy(xm)[None, None])[0, 0].numpy()
+            y, ym = values[o : o + 2].T, mask[o : o + 2].T
+            sse += np.where(ym, (y_hat - y) ** 2, 0.0).sum(axis=1)
+            count += ym.sum(axis=1)
+    np.testing.assert_array_equal(result.count, count)
+    np.testing.assert_allclose(result.sse, sse, rtol=1e-10)
 
 
-def test_run_training_is_seeded_and_records_identity(synthetic_dataset, tmp_path):
-    config = small_run_config(synthetic_dataset, epochs=2, max_steps=6)
+# --------------------------------------------------------------------------- run
+def test_run_training_is_seeded_and_records_the_version_plan(synthetic_dataset, tmp_path):
+    config = small_run_config(synthetic_dataset, epochs=3, max_steps=None)
     a = run_training(config, tmp_path / "a", log=lambda m: None)
     b = run_training(config, tmp_path / "b", log=lambda m: None)
-    assert a["global_step"] == 6 and a["epochs_completed"] == 1
+    assert a["global_step"] == 3 and a["epochs_completed"] == 3  # one logical update per epoch
     assert a["metrics_history"][-1]["evaluation"] == b["metrics_history"][-1]["evaluation"]
     assert a["parameters"]["actual"] == a["parameters"]["expected_formula"]
-    assert (tmp_path / "a" / "checkpoint_last.pt").exists() and (tmp_path / "a" / "checkpoint_best.pt").exists()
+    for name in ("checkpoint_last.pt", "checkpoint_best.pt", "versions.csv", "version_plan.json", "metrics.jsonl"):
+        assert (tmp_path / "a" / name).exists(), name
+    plan = json.loads((tmp_path / "a" / "version_plan.json").read_text())
+    assert plan["V_derived"] == 158 and plan["version_policy"]["confirmed"] is False
+    assert a["metrics_history"][-1]["versions_executed_per_update"] > 0
+    ckpt = load_checkpoint(tmp_path / "a" / "checkpoint_last.pt")
+    assert ckpt["version_policy"]["schedule"] == CANDIDATE.to_dict()
+    assert ckpt["version_plan_run_metadata"]["V_derived_for_training_timeline"] == 158
     with pytest.raises(FileExistsError):
         run_training(config, tmp_path / "a", log=lambda m: None)
+
+
+def test_max_steps_bounds_the_number_of_updates(synthetic_dataset, tmp_path):
+    summary = run_training(small_run_config(synthetic_dataset, epochs=10, max_steps=2), tmp_path / "r", log=lambda m: None)
+    assert summary["global_step"] == 2 and summary["epochs_completed"] == 2
 
 
 def test_output_range_incompatibility_is_reported_not_fixed(synthetic_dataset, tmp_path):
@@ -313,9 +381,9 @@ def test_output_range_incompatibility_is_reported_not_fixed(synthetic_dataset, t
     summary = run_training(run_config_from_dict(data), tmp_path / "r", log=messages.append)
     report = summary["output_range_report"]
     assert report["compatible"] is False and report["n_above"] > 0
+    assert "target_min" not in report and "target_max" not in report  # counts only, never values
     assert any("INCOMPATIBLE" in m for m in messages)
-    # Nothing was changed: the activation stays sigmoid in the recorded configuration.
-    assert summary["window_report"]["partitions"]["train"]["usable_windows"] > 0
+    assert summary["version_plan"]["partitions"]["train"]["eligible_versions"] > 0
 
 
 def test_resume_continues_from_checkpoint(synthetic_dataset, tmp_path):
@@ -323,5 +391,18 @@ def test_resume_continues_from_checkpoint(synthetic_dataset, tmp_path):
     run_training(first, tmp_path / "r", log=lambda m: None)
     second = small_run_config(synthetic_dataset, epochs=3, max_steps=None)
     summary = run_training(second, tmp_path / "r", resume=tmp_path / "r" / "checkpoint_last.pt", log=lambda m: None)
-    assert summary["epochs_completed"] == 3
+    assert summary["epochs_completed"] == 3 and summary["global_step"] == 3
     assert [h["epoch"] for h in summary["metrics_history"]] == [0, 1, 2, 3]
+
+
+def test_resume_rejects_a_different_schedule(synthetic_dataset, tmp_path):
+    from conftest import example_config_dict
+
+    from patternmash_network.runconfig import run_config_from_dict
+
+    run_training(small_run_config(synthetic_dataset, epochs=1, max_steps=None), tmp_path / "r", log=lambda m: None)
+    data = example_config_dict()
+    data["dataset"]["path"] = str(synthetic_dataset)
+    data["versions"]["schedule"]["origin_step"] = "P_days"
+    with pytest.raises(ValueError, match="different version schedule"):
+        run_training(run_config_from_dict(data), tmp_path / "r", resume=tmp_path / "r" / "checkpoint_last.pt", log=lambda m: None)

@@ -1,9 +1,11 @@
-# Parameter / shape conformance report
+# Conformance report
 
-Generated 2026-12-06 in the Session B sandbox: Python 3.14.10, torch
-2.15.0+cu132 (run on CPU), numpy 2.5.5, linux/aarch64. Every number below can be
-reproduced with the commands shown; nothing is compared against the unavailable
-original source files.
+Generated 2026-12-06 in the PatternMash integration worktree: Python 3.14.10,
+torch 2.15.0+cu132 (run on CPU), numpy 2.5.5, linux/aarch64, 10 CPUs, 11 GB RAM.
+Every number below can be reproduced with the commands shown; nothing is
+compared against the unavailable original source files. All results that depend
+on the version schedule use the **unconfirmed candidate** `day_1 / daily /
+ending_at_cutoff / drop` (see [`VERSIONS.md`](VERSIONS.md) §5).
 
 ## 1. Parameters and shapes
 
@@ -18,7 +20,8 @@ feature   = S*f*(k+1) + 2*h*d_k*(f+1) + C*(f+1) + C*(C+1)
 predictor = T*P*C + S*P*C + C + S*P
 ```
 
-**Section-6 synthetic fixture** — S=3, T=5, P=2, k=3, f=4, h=2, d_k=2, d_v=3 → N=15, C=6
+**Section-6 synthetic fixture** — S=3, T=5, P=2, k=3, f=4, h=2, d_k=2, d_v=3,
+gelu/gelu/identity/identity → N=15, C=6
 
 | Parameter | Shape | Count |
 |---|---|---:|
@@ -41,10 +44,12 @@ predictor = T*P*C + S*P*C + C + S*P
 | **total** (spec: 268) | | **268** |
 
 Forward shapes: `Z = ACHGateFeature(x, x_mask)` → `[B, V, 15, 6]`;
-`y_hat = ACHGatePrediction(Z)` → `[B, V, 3, 2]` (checked with V = 1 and V = 2).
+`y_hat = ACHGatePrediction(Z)` → `[B, V, 3, 2]`, checked with a B=2/V=3 fixture
+(tests) and with two synthetic timelines of different length (`V_b = 158, 138`,
+smoke test).
 
-**Real-data dry-run configuration** (`configs/real_data_dry_run.json`, S inferred
-from the published generation = 399) — T=7, P=1, k=3, f=4, h=2, d_k=4, d_v=4 → N=2793, C=8
+**Real-data configuration** (`configs/real_data_dry_run.json`, S inferred from
+the published generation = 399) — T=90, P=1, k=3, f=4, h=2, d_k=4, d_v=4 → N=35,910, C=8
 
 | Parameter | Shape | Count |
 |---|---|---:|
@@ -56,118 +61,161 @@ from the published generation = 399) — T=7, P=1, k=3, f=4, h=2, d_k=4, d_v=4 �
 | `feature.W_v.bias` | [8] | 8 |
 | `feature.W_o.weight` | [8, 8] | 64 |
 | `feature.W_o.bias` | [8] | 8 |
-| `prediction.P_channel` | [7, 1, 8] | 56 |
+| `prediction.P_channel` | [90, 1, 8] | 720 |
 | `prediction.B_channel` | [399, 1, 8] | 3192 |
 | `prediction.P_combine` | [8] | 8 |
 | `prediction.B_combine` | [399, 1] | 399 |
-| **feature / predictor / total** (formula 6576 / 3655 / 10231) | | **6576 / 3655 / 10231** |
+| **feature / predictor / total** (formula 6576 / 4319 / 10895) | | **6576 / 4319 / 10895** |
 
-## 2. Independent conformance tests (specification section 8)
+## 2. Acceptance tests
 
-`.venv/bin/python -m pytest -q` → **156 passed** (≈4 s on CPU). References are
-written independently of the production forward path (NumPy, float64; explicit
-loops for the convolution and predictor, per-head matrix algebra for attention),
-with dense nonzero asymmetric weights and `d_k != d_v`.
+`.venv/bin/python -m pytest -q` → **566 passed** (≈5 s on CPU): 380 in
+`test_versions.py`, 58 `test_config.py`, 51 `test_dataset_contract.py`, 22
+`test_architecture.py`, 21 `test_training.py`, 14 `test_masking.py`, 14
+`test_checkpoint.py`, 4 `test_cli.py`, 2 `test_end_to_end.py`. References are
+written independently of the production path: NumPy/float64 loops for the
+convolution and predictor, per-head matrix algebra for attention
+(`tests/reference.py`), and a calendar enumeration with dictionary lookups for
+the version plan (`reference_plan`), with dense nonzero asymmetric weights,
+nonzero biases, `S != T` and `d_k != d_v`.
 
-| § 8 item | Tests (file) |
+| Item | Tests |
 |---|---|
-| 1 contract validation, genuine zeros, missing values, stable order, malformed manifests, item/batch shapes | 51 tests in `test_dataset_contract.py` (valid load is read-only and never writes; 14 malformed-manifest and 4 unparseable-manifest cases; hash mismatch; staging names; float32 / non-bool / transposed / non-zero-unobserved / non-finite / pickled arrays; float32 conversion overflow; malformed timestamps, features, provenance; item `[1,S,T]`/`[1,S,P]` and batch `[B,1,S,T]`/`[B,1,S,P]`) |
-| 2 parameter shapes and counts | `test_fixture_parameter_counts_and_dimensions`, `test_exact_parameter_shapes`, `test_general_parameter_formula` ×3, `test_output_shapes_with_version_axis` |
-| 3 convolution vs explicit loop | `test_convolution_matches_explicit_loop[k=3,5]` (asymmetric kernels, biases, padding, 3 signals; reversed-kernel negative control), `test_convolution_does_not_mix_signals`, `test_convolution_activation_applied_at_specified_layout` |
-| 4 token order and inverse | `test_token_order_time_major_signal_fastest` (S=3 ≠ T=4, tagged values, mask flattening), `test_inverse_signal_time_view` |
-| 5 attention vs independent calculation | `test_attention_matches_independent_calculation[gelu,tanh]` (includes an empty slice), `test_attention_uses_full_width_projections` (split-before-projection negative control) |
-| 6 predictor vs explicit sums | `test_predictor_matches_explicit_sums` ×3 activation pairs (both biases, both activations, V=2), `test_predictor_activation_placement_is_distinguishable`, `test_predictor_initialisation_bounds`, `test_predictor_biases_give_nonzero_output_for_zero_features` |
-| 7 masked-input invariance | `test_masked_storage_does_not_change_outputs` ×5 (NaN, ±Inf, 1e30, −7.25), `test_random_masked_values_do_not_change_outputs`, `test_observed_nonfinite_values_are_rejected`, `test_serialised_fixtures_obey_finite_zero_contract` |
-| 8 key exclusion, exact-zero masked queries, empty histories | `test_invalid_keys_are_excluded` (no-key-mask negative control), `test_masked_queries_are_exact_zero_after_activation` and `test_masking_order_with_nonzero_activation_at_zero` (sigmoid, nonzero `W_o` bias), `test_empty_history_slices_are_finite_zeros_and_independent`, `test_all_empty_batch` |
-| 9 mixed empty/nonempty forward/backward | `test_mixed_empty_nonempty_batch_forward_backward_is_finite` (masked storage NaN) |
-| 10 future masks, missing targets, empty-target batch | `test_loss_uses_only_observed_future_targets`, `test_missing_target_storage_contributes_no_loss_or_gradient` (0 / NaN / 1e30 storage give identical loss and gradients), `test_target_mask_is_separate_from_history_mask`, `test_empty_target_batch_skips_optimizer_including_weight_decay` (AdamW, weight decay 0.5, stale gradients present), `test_nonfinite_predictions_or_targets_are_rejected` |
-| 11 gradient flow through both subnets | `test_gradient_flows_through_both_subnets` (every parameter tensor receives a finite nonzero gradient) |
-| 12 future perturbations | `test_future_perturbations_do_not_change_predictions`, `test_inputs_never_contain_target_days` |
-| 13 chronological partitions | `test_chronological_partitions_by_target_date` (exactly the 2 boundary-crossing blocks excluded), `test_validation_history_may_use_earlier_training_period`, `test_skips_are_counted_not_deleted`, `test_stride_and_partition_validation` |
-| 14 feature-only save/load | `test_feature_only_export_reproduces_outputs_without_predictor` (predictor constructor patched to raise; outputs bit-identical) plus 9 checkpoint/compatibility tests in `test_checkpoint.py` |
-| beyond § 8 | `test_config.py` (39: keyword-only fields, bool rejection, odd k, f % h, no `FeatureConfig.d_p`, activation whitelist and argument validation, no expression evaluation, numerically verified activation minima, output-range reporting, strict JSON/TOML run configs, `signal: "infer"`); `test_training.py` metric aggregation, seeded reproducibility, resume, range reporting; `test_cli.py` (all commands end-to-end, error exits, `python -m` entry point, smoke test) |
+| 1 actual preparation output satisfies the contract (holes, genuine zeros, no reordering) | `test_end_to_end.py::test_actual_preparation_output_satisfies_the_contract` runs `baseline/reorganize.py` and its `--validate` on fabricated raw tables with a 7-day calendar hole, then checks consecutive dates, empty hole rows, `timestamps.csv`/`features.csv` order and a genuine observed zero; 51 reader tests in `test_dataset_contract.py` (hashes, dtypes, transposed/pickled/non-finite arrays, malformed manifests/timestamps/features/provenance, staging directories, read-only loading, signal order) |
+| 2 scheduler counts and mappings for several D/P and boundary cases | `test_candidate_planner_matches_independent_calendar_enumeration` (24 candidate policies × 11 `(D,T,P)` sizes incl. `D < T`, `D = T`, `D = P`, `T = 1`, `P > T`), `test_V_depends_on_timeline_and_P_not_on_T`, `test_prediction_origin_is_first_predicted_day_not_last_visible_day`, `test_boundary_cases_follow_the_documented_candidates`, `test_independent_validation_rejects_corrupted_mappings`, `test_calendar_gaps_are_slots_and_never_change_the_schedule`, `test_single_version_timelines_are_supported`, `test_scheduling_rule_is_unconfirmed_and_has_no_defaults` |
+| 3 aligned per-version tensors, stable identity, no broadcasting | `test_B2_V3_fixture_has_aligned_distinct_versions_and_stable_identity` (brute-force reconstruction of every slot), `test_collation_padding_is_marked_and_never_becomes_an_example`, `test_execution_packing_preserves_pair_identity`, `test_version_tensor_and_batch_shapes`, `test_output_shapes_with_version_axis` |
+| 4 convolution, tokens, attention, predictor vs independent references | `test_convolution_matches_explicit_loop[k=3,5]` (reversed-kernel negative control), `test_convolution_does_not_mix_signals`, `test_convolution_activation_applied_at_specified_layout`, `test_token_order_time_major_signal_fastest`, `test_inverse_signal_time_view`, `test_attention_matches_independent_calculation[gelu,tanh]`, `test_attention_uses_full_width_projections` (split-before-projection negative control), `test_predictor_matches_explicit_sums` ×3, `test_predictor_activation_placement_is_distinguishable`, `test_predictor_initialisation_bounds`, `test_predictor_biases_give_nonzero_output_for_zero_features`, parameter shape/count tests |
+| 5 vectorised = per-`(b,v)` execution; perturbation isolated; gradients agree | `test_vectorized_execution_matches_explicit_per_pair_execution` (B=2, V=3, an empty pair, summed gradients, perturbation of one pair changes only that pair), `test_registry_activations_never_couple_batch_or_version_items` ×9, `test_chunked_execution_outputs_equal_unchunked_outputs` |
+| 6 masked poisoning at the tensor boundary, incl. source values hidden by the cutoff | `test_source_values_beyond_the_cutoff_and_masked_storage_never_reach_the_model` (both context placements × NaN / 1e30 / −7.5 written into the *source* after the cutoff and into masked storage), `test_masked_storage_does_not_change_outputs` ×5 (NaN, ±Inf, 1e30, −7.25), `test_random_masked_values_do_not_change_outputs`, `test_observed_nonfinite_values_are_rejected`, `test_serialised_fixtures_obey_finite_zero_contract`, `test_missing_target_storage_contributes_no_loss_or_gradient` |
+| 7 invalid keys excluded; masked queries and empty histories are finite zeros | `test_invalid_keys_are_excluded` (no-key-mask negative control), `test_masked_queries_are_exact_zero_after_activation`, `test_masking_order_with_nonzero_activation_at_zero` (sigmoid, nonzero `W_o` bias), `test_empty_history_slices_are_finite_zeros_and_independent`, `test_all_empty_batch`, `test_mixed_empty_nonempty_batch_forward_backward_is_finite` |
+| 8 both subnets learn; empty-target updates change nothing; empty versions keep identities | `test_gradient_flows_through_both_subnets`, `test_empty_target_update_skips_optimizer_including_weight_decay` (AdamW, weight decay 0.5, stale gradients present), `test_empty_versions_do_not_enter_updates_but_keep_their_ids`, `test_empty_versions_are_retained_with_identities_but_not_scored` |
+| 9 chunked = unchunked with unequal valid counts | `test_chunked_and_unchunked_updates_agree_with_unequal_valid_counts[clip None, 0.05]` (chunk sizes whole/1/3/8: one optimizer step, equal loss, gradients and updated parameters; clipping after accumulation), `test_chunked_execution_outputs_equal_unchunked_outputs` (Z and Y_hat per pair), `test_chunked_evaluation_sums_agree`, `test_update_loss_is_global_sum_over_count_of_valid_entries`, `test_metrics_aggregate_sse_over_counts_not_chunk_means`, `test_execution_chunk_size_is_validated_and_only_controls_memory` |
+| 10 chronological partitions; no held-out or future information in training inputs | `test_partitions_follow_target_dates_and_exclude_crossing_blocks` (24 policies), `test_held_out_targets_never_contribute_training_gradients` (with a positive control), `test_training_targets_lie_in_the_training_range`, `test_training_validity_mask_is_target_mask_and_eligibility_and_partition`, `test_future_targets_and_availability_do_not_enter_forward_inputs`, `test_inputs_never_contain_target_days` (24 policies), `test_rolling_validation_may_use_training_period_history` |
+| 11 feature-only export/reload reproduces features and mappings without a predictor | `test_feature_only_export_reproduces_outputs_without_predictor` and `test_extraction_reproduces_features_and_mappings_without_predictor` (predictor constructor patched to raise; bit-identical features; masks, IDs, origins and slot mappings equal the plan; filtered extraction keeps IDs; `[1,V,S,T,C]` layout), `test_extraction_replans_new_timelines_with_the_recorded_policy`, plus 11 checkpoint compatibility/format tests (schema, preprocessing, signal count, new dates, superseded v1 files, no overwrite) |
+| 12 end-to-end through the actual preparation entry point | `test_end_to_end.py::test_prepared_data_trains_reloads_and_extracts`: `reorganize.py` subprocess → preparation validator → network reader → derived plan (V = D − 2 for the candidate) → 30 bounded updates (training MSE decreases) → checkpoint reload and evaluation (equal to the run's final evaluation) → feature-only export → extraction `[1,78,7·S,6]` equal to the reloaded feature subnet, IDs `0..77`, exact zeros for empty contexts, `confirmed: false` recorded. `test_cli.py::test_full_command_workflow` runs every command. |
+
+Beyond the items: `test_config.py` (keyword-only fields, bool rejection, odd k,
+`f % h`, activation registry and argument validation, no expression evaluation,
+rejected custom callables, output-range reporting, strict JSON/TOML v2 run
+configs, mandatory scheduling choices with acknowledgement, no V/stride/count
+keys, rejected v1 and window-batch keys); `test_training.py` seeded runs,
+`max_steps`, resume, resume refusing a different schedule, range reporting;
+`test_reports_carry_dates_and_counts_but_never_values`; CLI error exits and the
+`python -m` entry point.
 
 ### Mutation check
 
 `.venv/bin/python tools/mutation_check.py` applies each defect to an isolated copy
-of the package; the suite must fail. **17 / 17 detected**: reversed temporal
-kernel, signal-major token order, masked inputs not cleared, no key mask, scale
-by `d_v`, query mask before activation, non-zero empty slices, direct
-`[B,V,N,C]→[B,V,S,T,C]` reshape, channel activation moved after combination,
-loss ignoring the target mask, optimizer called on empty-target batches, history
-window shifted into the future, partition by first target date only, reader
-sorting signals, hash check disabled, predictor bias dropped, history mask used
-as target mask.
+of `network/` (with `baseline/` alongside for the end-to-end test); an unmutated
+control copy must pass first. **29 / 29 detected**: reversed temporal kernel,
+signal-major token order, masked inputs not cleared, no key mask, scale by `d_v`,
+query mask before activation, non-zero empty slices, direct
+`[B,V,N,C]→[B,V,S,T,C]` reshape, channel activation after combination,
+predictor biases dropped, reader sorting signals, hash check disabled, first
+origin shifted, `P_days` step ignoring `P`, `drop` keeping incomplete intervals,
+origin day visible, context shifted one day later, targets starting at the
+cutoff, invisible slots entering `X`, empty-history versions eligible, crossing
+blocks joining a partition, the first item's versions broadcast across the
+batch, partition/eligibility ignored in the training mask, loss ignoring the
+target mask, optimizer stepped on an empty update, chunk means instead of the
+global count, optimizer step per chunk, clipping per chunk, extraction
+renumbering filtered versions.
 
 ## 3. Synthetic smoke test
 
-`.venv/bin/python -m patternmash_network smoke-test` → **10/10 checks passed**
-(≈1 s, deterministic). Purpose: implementation wiring and trainability only —
+`.venv/bin/python -m patternmash_network smoke-test` → **11/11 checks passed**
+(≈1–4 s, deterministic). Purpose: implementation wiring and trainability only —
 not real-data generalisation or biomedical usefulness. Synthetic generation
 D=160, S=3 (sinusoids + noise, 25 % missing, 3 forced empty days, a genuine
-observed zero, a consolidated duplicate provenance record); 93/29/29 usable
-train/validation/test windows, 2 boundary-crossing windows excluded. Bounded
-AdamW optimisation (240 steps): training MSE 33.66 → 1.27, later-dated
-validation MSE 34.04 → 1.21, test MSE 1.25 (raw scale). The feature-only export
-reproduces feature outputs exactly (max |Δ| = 0); extraction wrote
-`[156, 1, 15, 6]` features with masks and window metadata.
+observed zero, a consolidated duplicate provenance record). Derived plan V=158
+(independent of T and chunking); eligible versions train/validation/test
+98/29/29 with 436/135/135 observed targets, 2 boundary-crossing versions
+excluded. A B=2 forward over the first three versions of two timelines with
+`V_b = 158, 138` gives `Z [2,3,15,6]`, `y_hat [2,3,3,2]`. 150 logical
+AdamW updates (chunks of 64 versions): training MSE 33.99 → 1.553, later-dated
+validation MSE 34.04 → 1.407, test MSE 1.313 over 29 versions / 135 targets (raw
+scale). The feature-only export reproduces feature outputs exactly
+(max |Δ| = 0); extraction wrote `[1, 158, 15, 6]` features with masks, version
+IDs, origins and slot mappings.
 
 ## 4. Resources (S = 399)
 
-Attention runs over `N = T*S` tokens. Estimates from
-`.venv/bin/python -m patternmash_network resources --config configs/real_data_dry_run.json --signal 399 --batch-size 4 --history-values 7 14 30 60 90`
-(score matrix = batch × h × N² × 4 bytes; the training figure is a conservative
-4× math-backend bound):
+Attention runs over `N = T*S` tokens **per version**; `V` adds versions, not
+tokens. Theoretical figures from
+`.venv/bin/python -m patternmash_network resources --config configs/real_data_dry_run.json --signal 399 --pairs 1 --history-values 7 14 30 60 90`
+(score matrix = pairs × h × N² × 4 bytes; the training figure is the
+conservative 4× math-backend bound):
 
-| T | N | parameters | score matrix / batch of 4 | math-backend training bound |
+| T | N | parameters | score matrix per pair | math-backend training bound per pair |
 |---:|---:|---:|---:|---:|
-| 7 | 2,793 | 10,231 | 238 MiB | 952 MiB |
-| 14 | 5,586 | 10,287 | 952 MiB | 3.7 GiB |
-| 30 | 11,970 | 10,415 | 4.3 GiB | 17.1 GiB |
-| 60 | 23,940 | 10,655 | 17.1 GiB | 68.3 GiB |
-| 90 | 35,910 | 10,895 | 38.4 GiB | 153.7 GiB |
+| 7 | 2,793 | 10,231 | 59.5 MiB | 238 MiB |
+| 14 | 5,586 | 10,287 | 238 MiB | 952 MiB |
+| 30 | 11,970 | 10,415 | 1.1 GiB | 4.3 GiB |
+| 60 | 23,940 | 10,655 | 4.3 GiB | 17.1 GiB |
+| 90 | 35,910 | 10,895 | 9.6 GiB | 38.4 GiB |
 
-Measured forward + backward (no optimizer) on **real-scale synthetic** data
-(S=399, with the published generation's day count; attention cost does not
-depend on D), one process per case, peak RSS increase over the post-import
-baseline (~728 MiB):
+At the real configuration (T = 90) one version costs ≈41.3 GFLOP forward
+(≈124 GFLOP with backward).
 
-| case | batch | N | measured increase | backend |
-|---|---:|---:|---:|---|
-| T=7, d_k=d_v=4 | 4 | 2,793 | +31 MiB | CPU flash (O(N) memory) |
-| T=7, d_k=2, d_v=3 | 4 | 2,793 | +735 MiB (≈3.1× score matrix) | math (materialises scores) |
-| T=14, d_k=2, d_v=3 | 1 | 5,586 | +732 MiB | math |
-| T=30, d_k=d_v=4 | 4 | 11,970 | +47 MiB | CPU flash |
+Measured forward + backward of one version (synthetic random tensors, S=399, one
+process per case, peak-RSS increase over the post-construction baseline of
+≈562 MiB):
 
-PyTorch's CPU flash kernel requires equal query/value widths. With `d_k != d_v`
-(as in the section-6 fixture) SDPA falls back to the math backend, whose memory
-grows with `(T*S)^2`: at S = 399 a math-backend configuration with T ≈ 30 and
-batch 4 would need ≈13 GiB and exceeds this 11 GiB sandbox. This is reported,
-not worked around — no pooling, signal pruning or architecture change.
+| case | N | backend | theoretical score matrix | measured increase | time |
+|---|---:|---|---:|---:|---:|
+| T=7, d_k=2, d_v=3 | 2,793 | math | 60 MiB | +209 MiB | 0.04 s |
+| T=14, d_k=2, d_v=3 | 5,586 | math | 238 MiB | +733 MiB | 0.27 s |
+| T=14, d_k=d_v=4 | 5,586 | CPU flash | 238 MiB | +22 MiB | 0.09 s |
+| T=90, d_k=d_v=4 (real configuration) | 35,910 | CPU flash | 9.6 GiB | +31 MiB | 3.06 s (forward alone 0.62 s) |
 
-## 5. Real-data compatibility
+PyTorch's CPU flash kernel serves the Boolean key mask with O(N) memory when
+`d_k == d_v`; the theoretical score tensor is then never materialised. With
+`d_k != d_v` SDPA falls back to the math backend, which materialises ≈3× the
+score matrix: at T=90 that is ≈30–38 GiB per version and exceeds this sandbox.
+This is reported, not worked around — no pooling, signal pruning or
+architecture change. A logical training update runs one forward + backward per
+version with scorable training targets (≈3 s each at T=90 on this machine,
+sequentially); the per-partition counts for the real generation are in the
+local reports listed below.
 
-Session A's published generation `outputs/datasets/dataset-v1-9b037dee5a4941c1`
-(manifest SHA-256 `8c32a494…469c0f`) was validated **read-only** (file names,
-sizes and modification times identical before and after):
+## 5. Real-data compatibility (read-only)
+
+The published generation `outputs/datasets/dataset-v1-9b037dee5a4941c1`
+(manifest SHA-256 `8c32a494…469c0f`) was used **read-only**: SHA-256 checksums of
+the raw data directory and of every generation file were identical before and
+after all runs.
 
 * **Valid `patternmash.dataset.v1`** — hashes, dtypes, `[D,S]` shape, finite
   zero-filled values, consecutive dates, unique ordered feature identifiers and
   full provenance coverage all pass; S = 399 is inferred from `features.csv`.
-* **Bounded forward dry run passed** with `configs/real_data_dry_run.json`
-  (seeded random weights, no optimizer, 2 batches × 4 windows):
-  `Z [4, 1, 2793, 8]`, `y_hat [4, 1, 399, 1]`, all finite.
-* Per-partition window/target counts and the full report are kept in the
-  gitignored local file
-  `runs/real_data_validation_dataset-v1-9b037dee5a4941c1.json` (patient-derived
-  statistics are not committed).
+  The preparation output needed no change.
+* **Version plan inspected** under the candidate schedule at T = 90, P = 1, and
+  compared across all 24 candidate schedules (`--compare-candidates`, also at
+  P = 7). `V` is derived from the timeline and P; T never changes it.
+* **Bounded dry run passed** at the intended T = 90 without shrinking T or
+  capping V: three evenly spaced eligible versions of the full plan, one version
+  per execution chunk, seeded random weights, no optimizer:
+  `x [1,1,399,90]` → `Z [1,1,35910,8]` → `y_hat [1,1,399,1]`, all finite; the
+  backward check gave finite gradients for every parameter; peak RSS 733 →
+  783 MiB.
+* **Full patient training was not launched.**
+* Counts (V, padding, empty-history versions, per-partition eligible versions
+  and targets, pairs per update) are patient-derived and stay in the gitignored
+  local reports `runs/real_data/{validate_plan.json, inspect_versions.json,
+  inspect_candidates_P7.json, versions.csv, dry_run_T90.json}`.
 
-Re-run when a new generation is published:
+Re-run when a new generation is published (from `network/`; report paths must
+be new, existing files are never overwritten):
 
 ```bash
 REPO=/path/to/patternmesh
 GEN="$REPO/outputs/datasets/$(cat "$REPO/outputs/datasets/LATEST")"
-.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" \
-    --config configs/real_data_dry_run.json --dry-run --max-batches 2 \
-    --report "runs/real_data_validation_$(basename "$GEN").json"
+OUT="runs/real_data/$(basename "$GEN")"
+.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json \
+    --counts-only --report "$OUT/validate_plan.json"
+.venv/bin/python -m patternmash_network inspect-versions --dataset "$GEN" --config configs/real_data_dry_run.json \
+    --counts-only --compare-candidates --csv "$OUT/versions.csv" --report "$OUT/inspect_versions.json"
+.venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json \
+    --counts-only --dry-run --max-versions 3 --version-chunk-size 1 --backward-check \
+    --report "$OUT/dry_run_T90.json"
 ```

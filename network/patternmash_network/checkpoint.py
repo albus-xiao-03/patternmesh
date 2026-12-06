@@ -2,9 +2,15 @@
 
 Checkpoints hold both subnet states, optimizer/run state, the serialised
 architecture (activation names/arguments included), the ordered feature schema,
-the preprocessing mode and the dataset-manifest identity. Feature-only exports
-hold the feature state plus enough configuration to build ``ACHGateFeature``
-alone; loading one never constructs the predictor.
+the preprocessing mode, the dataset-manifest identity, the version-generation
+policy and the execution/training configuration. Feature-only exports hold the
+feature state plus enough configuration to build ``ACHGateFeature`` alone and to
+re-derive version plans; loading one never constructs the predictor.
+
+Format v1 files were produced by the superseded loader that fed one sliding
+window per batch item with a fixed ``V = 1`` axis. Their weights are
+architecture-compatible but were fitted to a different input construction, so
+they are rejected with an explanation instead of being silently reinterpreted.
 
 All files are written atomically and loaded with ``torch.load(weights_only=True)``.
 """
@@ -27,8 +33,9 @@ from .model import PatternMashNetwork
 __all__ = [
     "CHECKPOINT_FORMAT",
     "FEATURE_EXPORT_FORMAT",
+    "LEGACY_FORMATS",
     "TOKEN_ORDER",
-    "WINDOW_CONTEXT_NOTE",
+    "VERSION_CONTEXT_NOTE",
     "atomic_torch_save",
     "check_inference_compatibility",
     "export_feature",
@@ -38,14 +45,20 @@ __all__ = [
     "preprocessing_mode",
 ]
 
-CHECKPOINT_FORMAT = "patternmash_network.checkpoint.v1"
-FEATURE_EXPORT_FORMAT = "patternmash_network.feature_export.v1"
+CHECKPOINT_FORMAT = "patternmash_network.checkpoint.v2"
+FEATURE_EXPORT_FORMAT = "patternmash_network.feature_export.v2"
+LEGACY_FORMATS = {
+    "patternmash_network.checkpoint.v1": "checkpoint",
+    "patternmash_network.feature_export.v1": "feature export",
+}
 TOKEN_ORDER = "time-major tokens: n = t*S + s (signal index varies fastest); inverse view Z.reshape(B,V,T,S,C).permute(0,1,3,2,4)"
-WINDOW_CONTEXT_NOTE = (
-    "Window-context features: the centred temporal convolution and unrestricted attention operate over the whole "
-    "history window, so a token's latent vector may depend on measurements dated after that token's own day (but "
-    "before the forecast origin). They are not information available at each token's own timestamp, and they are "
-    "latent features - not corrected clinical values. Original measurements are never modified."
+VERSION_CONTEXT_NOTE = (
+    "Version-context features: each version's latent vectors are computed only from the observations visible at "
+    "that version's cutoff (positions at or after its prediction origin are zero and masked, even when the source "
+    "holds them). Within a version the centred temporal convolution and unrestricted attention mix all visible "
+    "positions, so a token's latent vector may depend on observations dated after that token's own day (but before "
+    "the version's prediction origin). They are not information available at each token's own timestamp, and they "
+    "are latent features - not corrected clinical values. Original measurements are never modified."
 )
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
@@ -79,6 +92,17 @@ def atomic_torch_save(payload: dict[str, Any], path: str | Path) -> Path:
 
 def _load(path: str | Path, expected_format: str, required: tuple[str, ...]) -> dict[str, Any]:
     payload = torch.load(Path(path), map_location="cpu", weights_only=True)
+    found_format = payload.get("format") if isinstance(payload, dict) else None
+    if found_format in LEGACY_FORMATS:
+        stride = (payload.get("window_spec") or {}).get("stride")
+        raise ValueError(
+            f"{path} is a {LEGACY_FORMATS[found_format]} in the superseded format {found_format!r}: it was produced "
+            "by the earlier loader that fed one sliding history window per batch item with a fixed V=1 axis"
+            + (f" (stride={stride})" if stride is not None else "")
+            + ". Its weights are architecture-compatible but were fitted to a different input construction, so they "
+            "are not reinterpreted and no equivalence of predictions is claimed. Retrain with the version planner "
+            f"to obtain a {expected_format!r} file."
+        )
     if not isinstance(payload, dict) or payload.get("format") != expected_format:
         found = payload.get("format") if isinstance(payload, dict) else type(payload).__name__
         raise ValueError(f"{path} is not a {expected_format} file (found {found!r})")
@@ -99,7 +123,10 @@ _CHECKPOINT_KEYS = (
     "feature_schema",
     "preprocessing",
     "model_dtype",
-    "window_spec",
+    "version_policy",
+    "execution",
+    "training",
+    "splits",
 )
 _EXPORT_KEYS = (
     "network_config",
@@ -109,6 +136,7 @@ _EXPORT_KEYS = (
     "preprocessing",
     "model_dtype",
     "history_T",
+    "version_policy",
 )
 
 
@@ -148,8 +176,11 @@ def export_feature(checkpoint_path: str | Path, output_path: str | Path) -> dict
         "signal_S": net.signal,
         "tokens_N": net.N,
         "latent_C": net.C,
+        "prediction_P": net.prediction.d_p,
         "token_order": TOKEN_ORDER,
-        "semantics": WINDOW_CONTEXT_NOTE,
+        "semantics": VERSION_CONTEXT_NOTE,
+        "version_policy": ckpt["version_policy"],
+        "training_version_plan": ckpt.get("version_plan_run_metadata"),
         "seed": ckpt["run_state"].get("seed"),
         "source_checkpoint": {
             "path": str(checkpoint_path.resolve()),
@@ -174,6 +205,9 @@ def load_feature_export(
         raise ValueError(f"{path}: feature_config disagrees with network_config.feature")
     if net.d_model != payload["history_T"]:
         raise ValueError(f"{path}: history_T disagrees with network_config.d_model")
+    policy = payload["version_policy"]
+    if policy.get("T") != net.d_model or policy.get("P") != net.prediction.d_p:
+        raise ValueError(f"{path}: version_policy T/P disagree with the network configuration")
     module = ACHGateFeature(feature, net)
     module.load_state_dict(payload["feature_state_dict"], strict=True)
     module = module.to(device=torch.device(device), dtype=_DTYPES[payload["model_dtype"]])

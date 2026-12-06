@@ -139,14 +139,28 @@ def test_torch_activations_map_to_named_registry_entries():
     assert resolve_activation({"name": "softplus", "args": {"beta": 2}}, field="x").args == {"beta": 2.0, "threshold": 20.0}
 
 
-def test_custom_callables_are_in_memory_only():
-    cfg = FeatureConfig(**{**FEATURE, "conv_activation": lambda x: x * 2})
-    with pytest.raises(TypeError, match="cannot be serialised"):
-        cfg.to_dict()
-    with pytest.raises(ValueError, match="parameter-free"):
-        FeatureConfig(**{**FEATURE, "atte_activation": nn.PReLU()})
-    with pytest.raises(ValueError, match="shape-preserving"):
-        FeatureConfig(**{**FEATURE, "atte_activation": lambda x: x.sum(-1)})
+def test_custom_callables_are_rejected():
+    # A shape-preserving callable can still couple independent (b, v) items, e.g. a
+    # softmax over the batch axis; only element-wise registry activations are allowed.
+    coupling = lambda x: torch.softmax(x, dim=0)  # noqa: E731
+    for value in (lambda x: x * 2, coupling, nn.PReLU(), nn.Softmax(dim=0)):
+        with pytest.raises(ValueError, match="registry activation"):
+            FeatureConfig(**{**FEATURE, "atte_activation": value})
+        with pytest.raises(ValueError, match="registry activation"):
+            PredictionConfig(**{**PREDICTION, "fc_channel_activation": value})
+
+
+@pytest.mark.parametrize("name", ACTIVATION_NAMES)
+def test_registry_activations_never_couple_batch_or_version_items(name):
+    act = NamedActivation(name)
+    x = torch.randn(2, 3, 4, 5, dtype=torch.float64)
+    out = act(x)
+    changed = x.clone()
+    changed[1, 2] += 10.0
+    out2 = act(changed)
+    mask = torch.ones(2, 3, dtype=torch.bool)
+    mask[1, 2] = False
+    assert torch.equal(out[mask], out2[mask])
 
 
 def test_non_monotone_activation_minima():
@@ -205,7 +219,7 @@ def test_signal_inference_and_validation():
 
 def test_toml_configs_are_supported(tmp_path):
     toml = """
-format = "patternmash_network.run_config.v1"
+format = "patternmash_network.run_config.v2"
 description = "toml example"
 [dataset]
 path = "data"
@@ -224,24 +238,29 @@ atte_activation = "gelu"
 d_p = 2
 fc_channel_activation = "identity"
 fc_combine_activation = "identity"
-[windows]
-stride = 2
+[versions]
+acknowledge_unconfirmed_schedule = true
+[versions.schedule]
+first_prediction_origin = "day_P"
+origin_step = "P_days"
+context_placement = "ending_at_interval_end"
+incomplete_final_interval = "pad"
 [splits]
 train = {first_target_date = "2024-01-01", last_target_date = "2024-03-01"}
 validation = {first_target_date = "2024-03-02", last_target_date = "2024-04-01"}
 test = {first_target_date = "2024-04-02", last_target_date = "2024-05-01"}
 [training]
 epochs = 1
-batch_size = 2
-eval_batch_size = 2
-shuffle = false
 max_steps = 3
+eval_interval = 1
 grad_clip_norm = 1.0
 [training.optimizer]
 name = "sgd"
 lr = 0.1
 weight_decay = 0.0
 momentum = 0.9
+[execution]
+version_chunk_size = 16
 [runtime]
 device = "cpu"
 dtype = "float64"
@@ -254,3 +273,72 @@ deterministic = false
     assert config.dataset_path == (tmp_path / "data").resolve()
     assert config.resolve_network(3).feature.conv_activation.args == {"negative_slope": 0.1}
     assert config.training.optimizer.momentum == 0.9 and config.runtime.dtype == "float64"
+    assert config.schedule.origin_step == "P_days" and config.execution.version_chunk_size == 16
+    assert config.to_dict()["versions"]["schedule"]["incomplete_final_interval"] == "pad"
+
+
+# --------------------------------------------------------------------------- versions in run configs
+def test_v1_window_configs_are_rejected_with_a_conversion_hint():
+    data = example_config_dict()
+    data["format"] = "patternmash_network.run_config.v1"
+    with pytest.raises(ValueError, match="superseded window loader") as info:
+        run_config_from_dict(data)
+    assert "versions" in str(info.value) and "version_chunk_size" in str(info.value)
+
+
+def test_unconfirmed_schedule_requires_explicit_acknowledgement():
+    data = example_config_dict()
+    data["versions"]["acknowledge_unconfirmed_schedule"] = False
+    with pytest.raises(ValueError, match="has not been confirmed"):
+        run_config_from_dict(data)
+    data["versions"]["acknowledge_unconfirmed_schedule"] = "yes"
+    with pytest.raises(TypeError):
+        run_config_from_dict(data)
+    data = example_config_dict()
+    del data["versions"]["acknowledge_unconfirmed_schedule"]
+    with pytest.raises(ValueError, match="acknowledge_unconfirmed_schedule"):
+        run_config_from_dict(data)
+
+
+@pytest.mark.parametrize("key", ["stride", "V", "num_versions"])
+def test_version_count_and_stride_are_not_configurable(key):
+    data = example_config_dict()
+    data["versions"]["schedule"][key] = 1
+    with pytest.raises(ValueError, match="derived from the timeline"):
+        run_config_from_dict(data)
+    data = example_config_dict()
+    data["versions"][key] = 3
+    with pytest.raises(ValueError, match="unknown"):
+        run_config_from_dict(data)
+
+
+def test_every_scheduling_choice_is_mandatory():
+    for key in ("first_prediction_origin", "origin_step", "context_placement", "incomplete_final_interval"):
+        data = example_config_dict()
+        del data["versions"]["schedule"][key]
+        with pytest.raises(ValueError, match="missing"):
+            run_config_from_dict(data)
+
+
+@pytest.mark.parametrize("key", ["batch_size", "eval_batch_size", "shuffle"])
+def test_window_batch_keys_are_rejected(key):
+    data = example_config_dict()
+    data["training"][key] = 4
+    with pytest.raises(ValueError, match="superseded window loader"):
+        run_config_from_dict(data)
+
+
+def test_execution_chunk_size_is_validated_and_only_controls_memory():
+    data = example_config_dict()
+    data["execution"]["version_chunk_size"] = 0
+    with pytest.raises(ValueError):
+        run_config_from_dict(data)
+    data["execution"]["version_chunk_size"] = True
+    with pytest.raises(TypeError):
+        run_config_from_dict(data)
+    data["execution"]["version_chunk_size"] = None
+    assert run_config_from_dict(data).execution.version_chunk_size is None
+    data = example_config_dict()
+    del data["execution"]
+    with pytest.raises(ValueError, match="execution"):
+        run_config_from_dict(data)

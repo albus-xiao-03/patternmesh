@@ -1,7 +1,9 @@
 """Mutation check: confirm the conformance tests fail for plausible implementation errors.
 
-Each mutation is applied to an isolated copy of the network directory (the
-working tree is never modified); the copied test suite must then FAIL.
+Each mutation is applied to an isolated copy of the network directory (with the
+preparation directory alongside it, which the end-to-end test invokes); the
+working tree is never modified. An unmutated control copy must pass first, so a
+mutation only counts as detected when the suite fails because of it.
 
     .venv/bin/python tools/mutation_check.py
 """
@@ -16,9 +18,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NETWORK_DIR = Path(__file__).resolve().parents[1]
+BASELINE_DIR = NETWORK_DIR.parent / "baseline"
+_IGNORE = shutil.ignore_patterns(".venv", "runs", "__pycache__", ".pytest_cache", "*.pyc")
 
 # (name, relative file, old text, new text)
 MUTATIONS = [
+    # ---------------------------------------------------------------- feature / prediction subnets
     ("reversed temporal kernel", "patternmash_network/feature.py",
      "q = self.conv(x_safe.reshape(b * v, s, t))",
      "q = F.conv1d(x_safe.reshape(b * v, s, t), self.conv.weight.flip(-1), self.conv.bias, padding='same', groups=s)"),
@@ -39,54 +44,101 @@ MUTATIONS = [
      "return z.reshape(b, v, d_model, signal, c).permute(0, 1, 3, 2, 4)", "return z.reshape(b, v, signal, d_model, c)"),
     ("channel activation after combination", "patternmash_network/prediction.py",
      "u = self.fc_channel_activation(u)  # [B, V, S, P, C]", "u = u  # moved"),
-    ("loss ignores target mask", "patternmash_network/training.py",
-     "    valid = y_mask.bool()\n    if not bool(valid.any()):\n        return None, 0",
-     "    valid = torch.ones_like(y_mask, dtype=torch.bool)\n    if not bool(y_mask.bool().any()):\n        return None, 0"),
-    ("optimizer called on empty-target batch", "patternmash_network/training.py",
-     "        return StepResult(skipped=True, n_targets=0, loss=None)",
-     "        optimizer.step()\n        return StepResult(skipped=True, n_targets=0, loss=None)"),
-    ("history window shifted into the future", "patternmash_network/windows.py",
-     '"x": self.values[o - t : o].transpose(0, 1).unsqueeze(0),\n'
-     '            "x_mask": self.mask[o - t : o].transpose(0, 1).unsqueeze(0),\n'
-     '            "y": self.values[o : o + p]',
-     '"x": self.values[o - t + 1 : o + 1].transpose(0, 1).unsqueeze(0),\n'
-     '            "x_mask": self.mask[o - t + 1 : o + 1].transpose(0, 1).unsqueeze(0),\n'
-     '            "y": self.values[o : o + p]'),
-    ("partition by first target date only", "patternmash_network/windows.py",
-     "if rng.first <= first and last <= rng.last:", "if rng.contains(first):"),
+    ("predictor biases dropped", "patternmash_network/prediction.py",
+     "y_hat = y_hat + self.B_combine", "y_hat = y_hat"),
+    # ---------------------------------------------------------------- dataset reader
     ("reader sorts signals", "patternmash_network/dataset.py",
      "    return tuple(records)\n\n\ndef _parse_provenance",
      "    return tuple(sorted(records, key=lambda r: r.feature_id))\n\n\ndef _parse_provenance"),
     ("hash check disabled", "patternmash_network/dataset.py",
      "if digest != manifest[\"sha256\"][name]:", "if False:"),
-    ("predictor biases dropped", "patternmash_network/prediction.py",
-     "y_hat = y_hat + self.B_combine", "y_hat = y_hat"),
-    ("history mask used as target mask", "patternmash_network/training.py",
-     "    y_mask = batch[\"y_mask\"].to(device)\n    valid = y_mask.bool()",
-     "    y_mask = batch[\"x_mask\"][..., -batch[\"y\"].shape[-1]:].to(device)\n    valid = y_mask.bool()"),
+    # ---------------------------------------------------------------- version planner
+    ("first origin day_1 shifted to row 2", "patternmash_network/versions.py",
+     'return {"day_0": 0, "day_1": 1, "day_P": P}[self.first_prediction_origin]',
+     'return {"day_0": 0, "day_1": 2, "day_P": P}[self.first_prediction_origin]'),
+    ("P_days step ignores P", "patternmash_network/versions.py",
+     'return {"daily": 1, "P_days": P}[self.origin_step]', 'return {"daily": 1, "P_days": 1}[self.origin_step]'),
+    ("drop keeps incomplete final intervals", "patternmash_network/versions.py",
+     'last = D - P if policy.incomplete_final_interval == "drop" else D - 1', "last = D - 1"),
+    ("origin day visible", "patternmash_network/versions.py",
+     "input_visible = input_valid & (rows < origins[:, None])", "input_visible = input_valid & (rows <= origins[:, None])"),
+    ("context shifted one day later", "patternmash_network/versions.py",
+     "rows = origins[:, None] - T + offset + np.arange(T, dtype=np.int64)[None, :]",
+     "rows = origins[:, None] - T + offset + 1 + np.arange(T, dtype=np.int64)[None, :]"),
+    ("targets start at the cutoff", "patternmash_network/versions.py",
+     "trows = origins[:, None] + np.arange(P, dtype=np.int64)[None, :]",
+     "trows = origins[:, None] - 1 + np.arange(P, dtype=np.int64)[None, :]"),
+    ("invisible slots enter X", "patternmash_network/versions.py",
+     "x_mask = slot_valid[..., None] & slot_visible[..., None] & observed", "x_mask = slot_valid[..., None] & observed"),
+    ("empty-history versions eligible", "patternmash_network/versions.py",
+     "        return ~self.empty_history", "        return np.ones_like(self.empty_history)"),
+    ("crossing blocks join a partition", "patternmash_network/versions.py",
+     "elif (slots == slots[0]).all() and slots[0] >= 0:", "elif slots[0] >= 0:"),
+    ("first item's versions broadcast across the batch", "patternmash_network/versions.py",
+     "            part = item.tensors(range(v0, stop), targets=targets)",
+     "            part = self.items[0].tensors(range(v0, stop), targets=targets)"),
+    ("partition/eligibility ignored in the training mask", "patternmash_network/versions.py",
+     'got["valid"] = got["y_mask"] & slots[:, None, :]', 'got["valid"] = got["y_mask"]'),
+    # ---------------------------------------------------------------- objective / logical updates
+    ("loss ignores target mask", "patternmash_network/training.py",
+     "    valid = valid.bool()\n    if not bool(valid.any()):\n        return None, 0",
+     "    valid = torch.ones_like(valid, dtype=torch.bool)\n    if not bool(valid.any()):\n        return None, 0"),
+    ("optimizer stepped on an empty update", "patternmash_network/training.py",
+     "        return UpdateResult(skipped=True, n_targets=0, loss=None)",
+     "        optimizer.step()\n        return UpdateResult(skipped=True, n_targets=0, loss=None)"),
+    ("chunk means instead of the global count", "patternmash_network/training.py",
+     "        (sse / total).backward()", "        (sse / max(int(valid.sum()), 1)).backward()"),
+    ("optimizer step per chunk", "patternmash_network/training.py",
+     "        counted += int(valid.sum())\n", "        counted += int(valid.sum())\n        optimizer.step()\n"),
+    ("clipping per chunk", "patternmash_network/training.py",
+     "        (sse / total).backward()\n",
+     "        (sse / total).backward()\n        if grad_clip_norm is not None:\n"
+     "            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)\n"),
+    # ---------------------------------------------------------------- extraction
+    ("extraction renumbers filtered versions", "patternmash_network/extract.py",
+     'np.save(staging / "version_id.npy", selected[None, :].astype(np.int64), allow_pickle=False)',
+     'np.save(staging / "version_id.npy", np.arange(n_sel)[None, :], allow_pickle=False)'),
 ]
+
+
+def _copy(tmp: str) -> Path:
+    copy = Path(tmp) / "network"
+    shutil.copytree(NETWORK_DIR, copy, ignore=_IGNORE)
+    shutil.copytree(BASELINE_DIR, Path(tmp) / "baseline", ignore=_IGNORE)
+    return copy
+
+
+def _pytest(copy: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"],
+        cwd=copy, capture_output=True, text=True, timeout=1800,
+        env={"PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin", "TMPDIR": tempfile.gettempdir()},
+    )
 
 
 def run(mutation: tuple[str, str, str, str]) -> tuple[str, bool, str]:
     name, rel, old, new = mutation
     with tempfile.TemporaryDirectory(prefix="mut-") as tmp:
-        copy = Path(tmp) / "network"
-        shutil.copytree(NETWORK_DIR, copy, ignore=shutil.ignore_patterns(".venv", "runs", "__pycache__", ".pytest_cache"))
+        copy = _copy(tmp)
         target = copy / rel
         text = target.read_text()
         if text.count(old) != 1:
             return name, False, f"mutation anchor found {text.count(old)} times"
         target.write_text(text.replace(old, new))
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"],
-            cwd=copy, capture_output=True, text=True, timeout=900,
-        )
+        result = _pytest(copy)
         killed = result.returncode != 0
-        failing = [line for line in result.stdout.splitlines() if line.startswith("FAILED")]
+        failing = [line for line in result.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))]
         return name, killed, failing[0] if failing else result.stdout.strip().splitlines()[-1]
 
 
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="mut-control-") as tmp:
+        control = _pytest(_copy(tmp))
+    if control.returncode != 0:
+        print("control copy FAILED without any mutation; fix the suite first:")
+        print("\n".join(control.stdout.strip().splitlines()[-15:]))
+        return 2
+    print(f"control copy passes: {control.stdout.strip().splitlines()[-1]}")
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(run, MUTATIONS))
     survived = 0
