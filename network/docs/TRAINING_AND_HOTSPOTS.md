@@ -8,18 +8,20 @@ Three scripts in `network/` sit on top of `patternmash_network` (they add no mod
 | `plot_training.py` | `training_history.csv` → `training_loss.png` (Matplotlib only; never loads the network). |
 | `hotspot.py` | One logical version → feature-only extraction → `hotspot.png`, `raw_features.png`, arrays, `metadata.json`. |
 
-Setup (adds Matplotlib to the library environment):
+Setup with a plain virtual environment (Python >= 3.11). On macOS use `requirements.txt`, not
+`requirements.lock.txt`: the lock file pins the Linux CUDA wheels of the sandbox.
 
 ```bash
 cd network
-uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python -r requirements.lock.txt -r requirements-visualization.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt -r requirements-visualization.txt
 ```
 
 ## Commands (run from `network/`)
 
 ```bash
-GEN=../outputs/datasets/$(cat ../outputs/datasets/LATEST)
+GEN=../outputs/datasets/dataset-v1-9b037dee5a4941c1   # current LATEST generation
 
 # 1. start training (T = 90; S from features.csv; V = max(0, D - P) from the planner)
 .venv/bin/python train.py --config configs/train_real_T90.json --dataset "$GEN" --output runs/exp_T90
