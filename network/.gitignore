@@ -1,0 +1,11 @@
+# Network-specific ignores (kept here so the shared root .gitignore is untouched).
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+
+# Training runs, checkpoints, feature exports, extracted features and real-data
+# dry-run reports can be derived from patient data: never version them.
+runs/
+*.pt

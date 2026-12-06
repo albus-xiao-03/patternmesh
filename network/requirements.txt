@@ -1,0 +1,6 @@
+# Direct requirements of the network library (network-specific; the repository
+# root configuration is intentionally untouched). Exact tested versions are in
+# requirements.lock.txt.
+numpy>=1.26
+torch>=2.1
+pytest>=8
