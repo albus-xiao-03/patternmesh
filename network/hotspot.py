@@ -281,6 +281,8 @@ def generate(
         torch_device = resolve_device(device)
     except RuntimeError as exc:
         raise HotspotError(f"{exc}; the device is not switched automatically") from None
+    if torch_device.type == "cuda" and torch_device.index is not None and torch_device.index >= torch.cuda.device_count():
+        raise HotspotError(f"{device!r} requested but only {torch.cuda.device_count()} CUDA device(s) are visible")
     try:
         feature_network, info = load_feature_export(checkpoint, torch_device)  # ACHGateFeature only
     except ValueError as exc:

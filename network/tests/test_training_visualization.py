@@ -228,6 +228,32 @@ def test_hotspot_outputs_and_masked_distinction(trained, dataset_dir, tmp_path):
                          output=tmp_path, show=False)
 
 
+def test_unavailable_device_is_an_error_not_a_fallback(dataset_dir, tmp_path):
+    raw = config(epochs=1)
+    raw["runtime"]["device"] = "cuda:7" if torch.cuda.is_available() else "cuda"
+    with pytest.raises(train.TrainingError, match="CUDA"):
+        train.train(raw, tmp_path / "exp", dataset_paths=[dataset_dir], show_plot=False)
+    assert not (tmp_path / "exp").exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available on this machine")
+def test_cuda_train_resume_and_hotspot(dataset_dir, tmp_path):
+    raw = config(epochs=2)
+    raw["runtime"]["device"] = "cuda"
+    train.train(raw, tmp_path / "gpu", dataset_paths=[dataset_dir], show_plot=False)
+    raw["training"]["epochs"] = 3
+    train.train(raw, tmp_path / "gpu", dataset_paths=[dataset_dir], resume=True, show_plot=False)
+    rows = history(tmp_path / "gpu")
+    assert [r["optimizer_step"] for r in rows] == ["0", "1", "2", "3"]
+    cpu_raw = config(epochs=3)
+    train.train(cpu_raw, tmp_path / "cpu", dataset_paths=[dataset_dir], show_plot=False)
+    for ra, rb in zip(rows, history(tmp_path / "cpu"), strict=True):  # same objective on both devices
+        assert float(ra["train_loss"]) == pytest.approx(float(rb["train_loss"]), rel=1e-3)
+    result = hotspot.generate(checkpoint=tmp_path / "gpu" / "feature.pt", dataset_paths=[dataset_dir],
+                              version_index=100, output=tmp_path / "hot", device="cuda", show=False)
+    assert (Path(result["output"]) / "hotspot.png").is_file()
+
+
 def test_plot_training_standalone(trained, tmp_path):
     assert "torch" not in plot_training.__dict__
     path = plot_training.plot_history(trained / "training_history.csv", output=tmp_path / "loss.png", show=False)

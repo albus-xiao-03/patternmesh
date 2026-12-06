@@ -31,6 +31,7 @@ import copy
 import csv
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -39,6 +40,9 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+
+# Deterministic cuBLAS on CUDA (runtime.deterministic); must be set before CUDA initialises. Ignored on cpu/mps.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
 
@@ -165,7 +169,17 @@ def _check_device(config: RunConfig) -> torch.device:
         raise TrainingError("MPS does not support float64; set runtime.dtype to float32 for --device mps")
     if device.type not in ("cpu", "mps", "cuda"):
         raise TrainingError(f"unsupported device {name!r}: use cpu, mps or cuda")
+    if device.type == "cuda" and device.index is not None and device.index >= torch.cuda.device_count():
+        raise TrainingError(f"{name!r} requested but only {torch.cuda.device_count()} CUDA device(s) are visible")
     return device
+
+
+def describe_device(device: torch.device) -> str:
+    if device.type == "cuda":
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(index)
+        return f"{device} ({props.name}, {props.total_memory / 2**30:.1f} GiB)"
+    return str(device)
 
 
 # --------------------------------------------------------------------------- progress
@@ -414,7 +428,7 @@ def train(
 
     lr = optimizer.param_groups[0]["lr"]
     print(
-        f"PatternMash training | device {device} | dtype {config.runtime.dtype} | preprocessing {section['preprocessing']}\n"
+        f"PatternMash training | device {describe_device(device)} | dtype {config.runtime.dtype} | preprocessing {section['preprocessing']}\n"
         f"  sequences B={len(timelines)} (batch_size {batch_size}, {len(batches)} logical update(s)/epoch) | "
         f"S={net.signal} T={net.d_model} P={net.prediction.d_p} C={net.C} N={net.N}\n"
         f"  derived V per sequence: {[t.V for t in timelines]} | scorable targets: train {train_targets}, "

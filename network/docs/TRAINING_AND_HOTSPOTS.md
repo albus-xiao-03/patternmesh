@@ -18,6 +18,19 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt -r requirements-visualization.txt
 ```
 
+### CUDA workstation
+
+* Linux x86_64: the default PyPI `torch` wheel installed by the commands above already includes CUDA.
+* Windows: PyPI `torch` is CPU-only. Install the CUDA build first, matching your driver
+  (see pytorch.org "Get Started"), e.g. `.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu126`,
+  then `.venv\Scripts\python -m pip install -r requirements.txt -r requirements-visualization.txt`.
+* Check: `.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())"`.
+* Run with `--device cuda` (or `cuda:1` for the second GPU) on `train.py` and `hotspot.py`. An unavailable or
+  out-of-range GPU is an error; nothing falls back to the CPU automatically.
+* `pytest` runs an extra CUDA train/resume/hotspot test when a GPU is visible (skipped otherwise).
+* `train.py` sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` (unless already set) for deterministic cuBLAS.
+* Checkpoints are device-independent: a run started on CUDA can be resumed with `--device cpu`/`mps` and vice versa.
+
 ## Commands (run from `network/`)
 
 ```bash
@@ -82,3 +95,6 @@ Colours are learned feature activations, not medical severity or validated clini
   `--device mps --version-chunk-size 1`. If MPS runs out of memory, the script stops with a clear message
   (checkpoints so far are kept); continue with `--resume runs/exp_T90 --device cpu`. MPS was not available in
   this sandbox, so it is untested here.
+* On CUDA, start with `--device cuda --version-chunk-size 1`. If GPU memory allows, a larger chunk (e.g. 4 or 8)
+  runs faster and does not change the logical update or the result. On out-of-memory, resume with a smaller
+  `--version-chunk-size`. No GPU was available in this sandbox, so CUDA is untested here.
