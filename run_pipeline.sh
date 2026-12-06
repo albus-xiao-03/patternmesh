@@ -25,7 +25,8 @@ Usage: ./run_pipeline.sh [options]
   --config FILE             training config (default: network/configs/train_real_T90.json)
   --data-dir DIR            raw input data (default: data)
   --dataset DIR             use this prepared dataset; skip preparation
-  --python EXE              interpreter used to create .venv (default: python3)
+  --python EXE              Python 3.14 interpreter used to create .venv
+                            (default: python3.14, else python3 if it is 3.14)
   --skip-install            do not pip-install requirements
   --with-tests              run the test suite after installing
   --skip-train              do not train; plot + hotspot from the existing experiment
@@ -38,7 +39,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 DEVICE=""; EPOCHS=""; CHUNK=""; EXPERIMENT="exp_T90"; VERSION_INDEX="500"
-CONFIG="network/configs/train_real_T90.json"; DATA_DIR="data"; DATASET=""; PYTHON_BOOT="python3"
+CONFIG="network/configs/train_real_T90.json"; DATA_DIR="data"; DATASET=""; PYTHON_BOOT=""
 SKIP_INSTALL=0; WITH_TESTS=0; SKIP_TRAIN=0; HEADLESS=0
 
 while [ $# -gt 0 ]; do
@@ -62,6 +63,10 @@ while [ $# -gt 0 ]; do
 done
 
 step() { printf '\n==> %s\n' "$*"; }
+
+REQUIRED_PYTHON="3.14"
+python_version() { "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "unknown"; }
+is_required_python() { [ "$(python_version "$1")" = "$REQUIRED_PYTHON" ]; }
 die() { echo "error: $*" >&2; exit 2; }
 
 for f in train.py plot_training.py hotspot.py baseline/reorganize.py network/requirements.txt; do
@@ -75,11 +80,21 @@ EXP_DIR="outputs/experiments/$EXPERIMENT"
 # ------------------------------------------------------------------ 1. environment
 step "1/6 Python environment (.venv)"
 if [ ! -x "$PY" ]; then
-    command -v "$PYTHON_BOOT" >/dev/null 2>&1 || die "$PYTHON_BOOT not found; pass --python /path/to/python3.11+"
+    if [ -z "$PYTHON_BOOT" ]; then
+        for candidate in python3.14 python3; do
+            if command -v "$candidate" >/dev/null 2>&1 && is_required_python "$candidate"; then
+                PYTHON_BOOT="$candidate"; break
+            fi
+        done
+        [ -n "$PYTHON_BOOT" ] || die "Python $REQUIRED_PYTHON not found (python3.14 / python3); install it, e.g. 'brew install python@3.14', or pass --python /path/to/python3.14"
+    fi
+    command -v "$PYTHON_BOOT" >/dev/null 2>&1 || die "$PYTHON_BOOT not found"
+    is_required_python "$PYTHON_BOOT" || die "$PYTHON_BOOT is Python $(python_version "$PYTHON_BOOT"), not $REQUIRED_PYTHON"
+    echo "creating .venv with $PYTHON_BOOT ($(python_version "$PYTHON_BOOT"))"
     "$PYTHON_BOOT" -m venv .venv
 fi
-"$PY" -c 'import sys; assert sys.version_info >= (3, 11), sys.version' \
-    || die ".venv uses Python < 3.11; remove .venv and pass --python with Python 3.11 or newer"
+is_required_python "$PY" || die ".venv uses Python $(python_version "$PY"), not $REQUIRED_PYTHON. Rebuild it: rm -rf .venv && ./run_pipeline.sh"
+echo "python: $(python_version "$PY") (.venv)"
 if [ "$SKIP_INSTALL" -eq 0 ]; then
     "$PY" -m pip install --quiet --upgrade pip
     "$PY" -m pip install --quiet -r network/requirements.txt -r network/requirements-visualization.txt
