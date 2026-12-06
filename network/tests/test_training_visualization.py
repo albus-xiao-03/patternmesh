@@ -17,7 +17,9 @@ pytest.importorskip("matplotlib")
 os.environ["PATTERNMASH_HEADLESS"] = "1"
 
 NETWORK_DIR = Path(__file__).resolve().parents[1]
+REPO_DIR = NETWORK_DIR.parent  # train.py, plot_training.py and hotspot.py live in the repository root
 sys.path.insert(0, str(NETWORK_DIR))
+sys.path.insert(0, str(REPO_DIR))
 
 import hotspot
 import plot_training

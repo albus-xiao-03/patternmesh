@@ -6,8 +6,8 @@ history (or at ``--output``) before trying to open a window.
 
 Usage::
 
-    python plot_training.py runs/EXPERIMENT/training_history.csv [--headless] [--output FIG.png]
-    python plot_training.py runs/EXPERIMENT                       # directory form
+    python plot_training.py outputs/experiments/NAME/training_history.csv [--headless] [--output FIG.png]
+    python plot_training.py outputs/experiments/NAME                       # directory form
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 {
   "format": "patternmash_network.run_config.v3",
-  "description": "EXPLICITLY SYNTHETIC example for train.py (fixture values, not tuned settings). Generate the dataset with: .venv/bin/python -m patternmash_network synthetic-data --config configs/synthetic_example.json --output runs/synthetic_dataset",
+  "description": "EXPLICITLY SYNTHETIC example for train.py (fixture values, not tuned settings). From the repository root generate the dataset with: PYTHONPATH=network .venv/bin/python -m patternmash_network synthetic-data --config network/configs/synthetic_example.json --output outputs/synthetic/dataset",
   "dataset": {
     "path": "../runs/synthetic_dataset"
   },

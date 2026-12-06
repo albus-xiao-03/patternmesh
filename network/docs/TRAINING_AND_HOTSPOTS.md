@@ -1,6 +1,7 @@
 # Training, loss plot and hotspot maps
 
-Three scripts in `network/` sit on top of `patternmash_network` (they add no model code):
+Three scripts in the **repository root** sit on top of `network/patternmash_network` (they add no model code).
+Run every command below from the repository root (`patternmesh/`).
 
 | Script | Purpose |
 |---|---|
@@ -8,63 +9,73 @@ Three scripts in `network/` sit on top of `patternmash_network` (they add no mod
 | `plot_training.py` | `training_history.csv` → `training_loss.png` (Matplotlib only; never loads the network). |
 | `hotspot.py` | One logical version → feature-only extraction → `hotspot.png`, `raw_features.png`, arrays, `metadata.json`. |
 
-Setup with a plain virtual environment (Python >= 3.11). On macOS use `requirements.txt`, not
-`requirements.lock.txt`: the lock file pins the Linux CUDA wheels of the sandbox.
+The scripts add `network/` to the import path themselves; no install of the package and no `PYTHONPATH` is needed.
+
+## Setup (once, root virtual environment, Python >= 3.11)
+
+Use `network/requirements.txt`, not `network/requirements.lock.txt`: the lock file pins the Linux CUDA wheels of
+the development sandbox.
+
+macOS / Linux:
 
 ```bash
-cd network
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt -r requirements-visualization.txt
+.venv/bin/python -m pip install -r network/requirements.txt -r network/requirements-visualization.txt
+.venv/bin/python -m pytest -q network/tests
 ```
 
 ### CUDA workstation
 
-* Linux x86_64: the default PyPI `torch` wheel installed by the commands above already includes CUDA.
+* Linux x86_64: the default PyPI `torch` wheel installed above already includes CUDA.
 * Windows: PyPI `torch` is CPU-only. Install the CUDA build first, matching your driver
-  (see pytorch.org "Get Started"), e.g. `.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu126`,
-  then `.venv\Scripts\python -m pip install -r requirements.txt -r requirements-visualization.txt`.
+  (pytorch.org "Get Started"), e.g. `.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu126`,
+  then `.venv\Scripts\python -m pip install -r network\requirements.txt -r network\requirements-visualization.txt`.
 * Check: `.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.device_count())"`.
-* Run with `--device cuda` (or `cuda:1` for the second GPU) on `train.py` and `hotspot.py`. An unavailable or
+* Use `--device cuda` (or `cuda:1` for the second GPU) on `train.py` and `hotspot.py`. An unavailable or
   out-of-range GPU is an error; nothing falls back to the CPU automatically.
 * `pytest` runs an extra CUDA train/resume/hotspot test when a GPU is visible (skipped otherwise).
 * `train.py` sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` (unless already set) for deterministic cuBLAS.
 * Checkpoints are device-independent: a run started on CUDA can be resumed with `--device cpu`/`mps` and vice versa.
 
-## Commands (run from `network/`)
+## Commands (from the repository root)
+
+Keep experiments under `outputs/` (git-ignored): checkpoints, features and figures are patient-derived.
 
 ```bash
-GEN=../outputs/datasets/dataset-v1-9b037dee5a4941c1   # current LATEST generation
-
 # 1. start training (T = 90; S from features.csv; V = max(0, D - P) from the planner)
-.venv/bin/python train.py --config configs/train_real_T90.json --dataset "$GEN" --output runs/exp_T90
+.venv/bin/python train.py --config network/configs/train_real_T90.json --dataset outputs/datasets/dataset-v1-9b037dee5a4941c1 --output outputs/experiments/exp_T90
+#    on a CUDA workstation add:  --device cuda      (the config's default device is mps)
 
 # 2. resume (only --epochs, --device, --version-chunk-size may change)
-.venv/bin/python train.py --resume runs/exp_T90 --epochs 60
+.venv/bin/python train.py --resume outputs/experiments/exp_T90 --epochs 60
 
 # 3. training results (standalone; add --headless to only save the PNG)
-.venv/bin/python plot_training.py runs/exp_T90
+.venv/bin/python plot_training.py outputs/experiments/exp_T90
 
-# 4. hotspot map for logical version 500 (zero-based, 0..V-1 of the original plan)
-.venv/bin/python hotspot.py --checkpoint runs/exp_T90/feature.pt --dataset "$GEN" \
-    --version-index 500 --output runs/exp_T90/hotspots
+# 4. hotspot map for logical version 500 (zero-based, 0..V-1 of the original plan; V = 1118 for this dataset)
+.venv/bin/python hotspot.py --checkpoint outputs/experiments/exp_T90/feature.pt --dataset outputs/datasets/dataset-v1-9b037dee5a4941c1 --version-index 500 --output outputs/experiments/exp_T90/hotspots
 ```
 
-Synthetic demo: generate data with
-`.venv/bin/python -m patternmash_network synthetic-data --config configs/synthetic_example.json --output runs/synthetic_dataset`, then use
-`configs/train_synthetic.json` with `--dataset runs/synthetic_dataset`.
+Synthetic demo (seconds, no patient data):
+
+```bash
+PYTHONPATH=network .venv/bin/python -m patternmash_network synthetic-data --config network/configs/synthetic_example.json --output outputs/synthetic/dataset
+.venv/bin/python train.py --config network/configs/train_synthetic.json --dataset outputs/synthetic/dataset --output outputs/synthetic/exp
+.venv/bin/python hotspot.py --checkpoint outputs/synthetic/exp/feature.pt --dataset outputs/synthetic/dataset --version-index 100 --output outputs/synthetic/exp/hotspots
+```
 
 ## Configuration
 
-`train.py` reads a `run_config.v3` file (see `README.md`) plus an optional
+`train.py` reads a `run_config.v3` file (see `network/README.md`) plus an optional
 `train_script` section: `batch_size` (independent sequences, i.e. `--dataset`
 directories, per logical update) and `preprocessing` (only `raw` exists; no
 approved normalisation is available). Command-line overrides: `--d-model`,
 `--d-p`, `--k`, `--f`, `--h`, `--d-k`, `--d-v`, `--conv-activation`,
 `--atte-activation`, `--batch-size`, `--version-chunk-size`, `--epochs`, `--lr`,
-`--weight-decay`, `--seed`, `--device` (`cpu`/`mps`/`cuda`; an unavailable
+`--weight-decay`, `--seed`, `--device` (`cpu`/`mps`/`cuda[:N]`; an unavailable
 device is an error, never silently replaced), `--preprocessing`. All resolved
-values are written to `run_config.json`.
+values are written to `run_config.json`. Existing experiment directories are never overwritten.
 
 ## Outputs
 
@@ -84,7 +95,6 @@ Hotspot options: `--vmin/--vmax` fixed colour scale (default: local scale over u
 S), `--batch-index` (selects among several `--dataset` sequences), `--overwrite`, `--headless`, `--device`.
 
 Colours are learned feature activations, not medical severity or validated clinical significance.
-`runs/` is gitignored: real-data checkpoints, features and figures are patient-derived and must stay local.
 
 ## Resource notes (real dataset: S = 399, T = 90, N = 35,910 tokens per version)
 
@@ -93,8 +103,8 @@ Colours are learned feature activations, not medical severity or validated clini
   `version_chunk_size = 1`, so about 2.5 min per epoch including validation.
 * The math-backend attention estimate is 9.6 GiB of score matrices per version. On Apple Silicon start with
   `--device mps --version-chunk-size 1`. If MPS runs out of memory, the script stops with a clear message
-  (checkpoints so far are kept); continue with `--resume runs/exp_T90 --device cpu`. MPS was not available in
-  this sandbox, so it is untested here.
+  (checkpoints so far are kept); continue with `--resume outputs/experiments/exp_T90 --device cpu`. MPS was not
+  available in the development sandbox, so it is untested.
 * On CUDA, start with `--device cuda --version-chunk-size 1`. If GPU memory allows, a larger chunk (e.g. 4 or 8)
   runs faster and does not change the logical update or the result. On out-of-memory, resume with a smaller
-  `--version-chunk-size`. No GPU was available in this sandbox, so CUDA is untested here.
+  `--version-chunk-size`. No GPU was available in the development sandbox, so CUDA is untested.

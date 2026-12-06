@@ -18,8 +18,8 @@ clinical significance. The maps are meant to guide human investigation only.
 
 Usage::
 
-    python hotspot.py --checkpoint runs/EXP/feature.pt --dataset DATASET_DIR --version-index 500 \
-        --output runs/EXP/hotspots [--batch-index 0] [--vmin 0 --vmax 5] [--headless]
+    python hotspot.py --checkpoint outputs/experiments/NAME/feature.pt --dataset DATASET_DIR --version-index 500 \
+        --output outputs/experiments/NAME/hotspots [--batch-index 0] [--vmin 0 --vmax 5] [--headless]
 """
 
 from __future__ import annotations
@@ -31,9 +31,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+HERE = Path(__file__).resolve().parent  # repository root
+for _path in (HERE, HERE / "network"):  # sibling scripts + the patternmash_network library
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import numpy as np
 import torch

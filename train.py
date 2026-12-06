@@ -20,8 +20,10 @@ the automatic training-loss figure.
 
 Usage::
 
-    python train.py --config configs/train_real_T90.json --dataset DATASET_DIR --output runs/EXPERIMENT
-    python train.py --resume runs/EXPERIMENT [--epochs 200]
+    python train.py --config network/configs/train_real_T90.json --dataset DATASET_DIR --output outputs/experiments/NAME
+    python train.py --resume outputs/experiments/NAME [--epochs 200]
+
+Keep experiments under outputs/ (git-ignored): checkpoints and figures are patient-derived.
 """
 
 from __future__ import annotations
@@ -37,9 +39,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+HERE = Path(__file__).resolve().parent  # repository root
+for _path in (HERE, HERE / "network"):  # sibling scripts + the patternmash_network library
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 # Deterministic cuBLAS on CUDA (runtime.deterministic); must be set before CUDA initialises. Ignored on cpu/mps.
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
