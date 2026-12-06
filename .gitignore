@@ -1,2 +1,14 @@
 # Data
 data/
+
+# Review site (derived from medical data)
+review/
+
+# Baseline reorganization outputs (derived patient data: tensors, provenance)
+outputs/
+
+# Local Python environment and caches
+.venv/
+__pycache__/
+.pytest_cache/
+.tmp/
