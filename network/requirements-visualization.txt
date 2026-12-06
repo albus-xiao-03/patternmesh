@@ -1,0 +1,2 @@
+# Plotting for train.py / plot_training.py / hotspot.py (tested with matplotlib 3.11.2)
+matplotlib>=3.8

@@ -1,0 +1,68 @@
+{
+  "format": "patternmash_network.run_config.v3",
+  "description": "Intended real-data training for train.py: T = d_model = 90, S inferred from features.csv, V = max(0, D - P) derived by the confirmed planner. Architecture values and partitions are untuned explicit choices carried over from real_data_dry_run.json. Raw values (no approved normalisation exists). version_chunk_size bounds memory only. One logical optimizer update per epoch per batch of sequences.",
+  "dataset": {
+    "path": null
+  },
+  "model": {
+    "signal": "infer",
+    "d_model": 90,
+    "feature": {
+      "k": 3,
+      "f": 4,
+      "conv_activation": "gelu",
+      "d_k": 4,
+      "d_v": 4,
+      "h": 2,
+      "atte_activation": "gelu"
+    },
+    "prediction": {
+      "d_p": 1,
+      "fc_channel_activation": "identity",
+      "fc_combine_activation": "identity"
+    }
+  },
+  "splits": {
+    "train": {
+      "first_target_date": "2023-01-01",
+      "last_target_date": "2025-12-31"
+    },
+    "validation": {
+      "first_target_date": "2026-01-01",
+      "last_target_date": "2026-06-30"
+    },
+    "test": {
+      "first_target_date": "2026-07-01",
+      "last_target_date": "2026-12-31"
+    }
+  },
+  "training": {
+    "epochs": 30,
+    "max_steps": null,
+    "eval_interval": 5,
+    "grad_clip_norm": null,
+    "optimizer": {
+      "name": "adamw",
+      "lr": 0.001,
+      "weight_decay": 0.0,
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08
+    }
+  },
+  "execution": {
+    "version_chunk_size": 1
+  },
+  "runtime": {
+    "device": "mps",
+    "dtype": "float32",
+    "seed": 20261206,
+    "deterministic": true
+  },
+  "train_script": {
+    "batch_size": 1,
+    "preprocessing": "raw"
+  }
+}
