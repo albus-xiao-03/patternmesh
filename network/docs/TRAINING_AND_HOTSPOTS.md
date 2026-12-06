@@ -43,6 +43,14 @@ python3 -m venv .venv
 Keep experiments under `outputs/` (git-ignored): checkpoints, features and figures are patient-derived.
 
 ```bash
+# 0. build the dataset from data/ (writes outputs/datasets/dataset-v1-<hash>/ and outputs/datasets/LATEST),
+#    validate it with both the preparation script and the network library, and remember its directory
+.venv/bin/python baseline/reorganize.py --data-dir data --datasets-dir outputs/datasets
+GEN="outputs/datasets/$(cat outputs/datasets/LATEST)"; echo "$GEN"
+.venv/bin/python baseline/reorganize.py --validate "$GEN"
+PYTHONPATH=network .venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config network/configs/real_data_dry_run.json --counts-only
+#    (with the current data/ this is outputs/datasets/dataset-v1-9b037dee5a4941c1; "$GEN" works either way)
+
 # 1. start training (T = 90; S from features.csv; V = max(0, D - P) from the planner)
 .venv/bin/python train.py --config network/configs/train_real_T90.json --dataset outputs/datasets/dataset-v1-9b037dee5a4941c1 --output outputs/experiments/exp_T90
 #    on a CUDA workstation add:  --device cuda      (the config's default device is mps)
