@@ -59,12 +59,12 @@ from .resources import attention_cost, count_trainable_parameters, expected_para
 from .runconfig import RunConfig, resolve_device
 from .splits import DateRange, SplitSpec
 from .versions import (
-    SchedulePolicy,
     VersionBatch,
     VersionedTimeline,
     assign_partitions,
     plan_summary,
     plan_versions,
+    schedule_metadata,
     to_model_tensors,
     version_rows,
 )
@@ -288,15 +288,23 @@ def peak_rss_bytes() -> int:
 def build_timeline(
     dataset: PreparedDataset,
     net: NetworkConfig,
-    policy: SchedulePolicy,
     splits: SplitSpec | Sequence[tuple[str, DateRange]] | None,
     dtype: torch.dtype,
 ) -> VersionedTimeline:
-    """Plan the dataset's versions and wrap it as one batch item (model dtype at runtime)."""
-    plan = plan_versions(dataset.dates, T=net.d_model, P=net.prediction.d_p, policy=policy)
+    """Plan the dataset's versions (confirmed rule) and wrap it as one batch item (model dtype at runtime)."""
+    plan = plan_versions(dataset.dates, T=net.d_model, P=net.prediction.d_p)
     assignment = None if splits is None else assign_partitions(plan, splits)
     values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
     return VersionedTimeline(values, mask, plan, assignment=assignment, name=str(dataset.root))
+
+
+def _require_versions(timeline: VersionedTimeline) -> None:
+    plan = timeline.plan
+    if plan.V == 0:
+        raise ValueError(
+            f"the timeline has D={plan.D} day(s) and P={plan.P}: the confirmed rule generates "
+            "V = max(0, D - P) = 0 versions, so there is nothing to run"
+        )
 
 
 def _scored_target_values(timeline: VersionedTimeline, partition: str) -> np.ndarray:
@@ -349,11 +357,6 @@ def write_version_table(path: Path, rows: list[dict[str, Any]]) -> None:
     tmp.replace(path)
 
 
-def _unconfirmed_warning(policy: SchedulePolicy, log: Callable[[str], None]) -> None:
-    if not policy.confirmed:
-        log(f"WARNING: version schedule [{policy.describe()}] is {policy.status}; results depend on it")
-
-
 # --------------------------------------------------------------------------- training run
 def run_training(
     config: RunConfig,
@@ -383,9 +386,8 @@ def run_training(
     for warning in dataset.warnings:
         log(f"dataset warning: {warning}")
     net = config.resolve_network(dataset.S)
-    policy = config.schedule
-    _unconfirmed_warning(policy, log)
-    timeline = build_timeline(dataset, net, policy, config.splits, dtype)
+    timeline = build_timeline(dataset, net, config.splits, dtype)
+    _require_versions(timeline)
     plan = timeline.plan
     batch = VersionBatch([timeline])
     summary_plan = plan_summary(plan, timeline.stats, timeline.assignment)
@@ -403,7 +405,7 @@ def run_training(
     optimizer = config.training.optimizer.build(model.parameters())
 
     resolved_config = config.to_dict(network=net, dataset_path=path.resolve())
-    version_policy = policy.metadata(plan.T, plan.P)
+    version_policy = schedule_metadata(plan.T, plan.P)
     start_epoch, global_step, skipped_updates = 0, 0, 0
     history: list[dict[str, Any]] = []
     best: dict[str, Any] = {"validation_mse": None, "epoch": None}
@@ -411,8 +413,7 @@ def run_training(
         payload = load_checkpoint(resume)
         if NetworkConfig.from_dict(payload["network_config"]) != net:
             raise ValueError("cannot resume: the checkpoint architecture differs from the configuration")
-        if payload["version_policy"]["schedule"] != policy.to_dict():
-            raise ValueError("cannot resume: the checkpoint was trained under a different version schedule")
+        # load_checkpoint already required the confirmed version rule with this T and P.
         check_inference_compatibility(payload, dataset)
         model.feature.load_state_dict(payload["feature_state_dict"], strict=True)
         model.prediction.load_state_dict(payload["prediction_state_dict"], strict=True)
@@ -575,7 +576,6 @@ def evaluate_checkpoint(
     torch_device = resolve_device(device)
     model = model_from_checkpoint(payload, torch_device).eval()
     net = model.config
-    policy = SchedulePolicy.from_dict(payload["version_policy"]["schedule"])
     if date_range is not None:
         ranges = [("custom", date_range)]
     else:
@@ -583,7 +583,7 @@ def evaluate_checkpoint(
         ranges = [(name, rng) for name, rng in splits if partitions is None or name in partitions]
         if not ranges:
             raise ValueError(f"none of the requested partitions {partitions} is defined in the checkpoint splits")
-    timeline = build_timeline(dataset, net, policy, ranges, model.feature.conv.weight.dtype)
+    timeline = build_timeline(dataset, net, ranges, model.feature.conv.weight.dtype)
     batch = VersionBatch([timeline])
     results: dict[str, Any] = {}
     for name, _ in ranges:
@@ -624,7 +624,8 @@ def forward_dry_run(
     torch_device = resolve_device(device or config.runtime.device)
     dtype = config.runtime.torch_dtype
     seed_everything(config.runtime.seed, config.runtime.deterministic)
-    timeline = build_timeline(dataset, net, config.schedule, config.splits, dtype)
+    timeline = build_timeline(dataset, net, config.splits, dtype)
+    _require_versions(timeline)
     plan = timeline.plan
     batch = VersionBatch([timeline])
     candidates = np.nonzero(timeline.stats.history_eligible)[0]

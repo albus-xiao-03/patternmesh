@@ -10,13 +10,14 @@ import sys
 import numpy as np
 import pytest
 import torch
-from conftest import CANDIDATE, EXAMPLE_CONFIG, NETWORK_DIR, example_config_dict, fixture_net
+from conftest import EXAMPLE_CONFIG, NETWORK_DIR, example_config_dict, fixture_net
 
 from patternmash_network.checkpoint import load_feature_export
 from patternmash_network.cli import main
 from patternmash_network.dataset import load_dataset, sha256_file
 from patternmash_network.layout import tokens_to_signal_time
 from patternmash_network.training import build_timeline
+from patternmash_network.versions import SCHEDULE_RULE, schedule_metadata
 
 
 @pytest.fixture
@@ -44,11 +45,15 @@ def test_full_command_workflow(workflow, capsys):
     ])
     assert code == 0
     out = capsys.readouterr().out
-    assert "V=158 versions" in out and "UNCONFIRMED" in out
+    assert "[confirmed rule]" in out and "V = max(0, D - P) = 158 versions" in out and "of V=158 versions" in out
     report = json.loads(report_path.read_text())
     plan = report["version_plan"]
+    # D = 160, P = 2: origins 2024-01-03..2024-06-08; one interval straddles each of the two inner boundaries,
+    # and the final (padded) interval belongs to the test range through its one valid target day.
     assert plan["V_derived"] == 158 and plan["versions_crossing_partition_boundary"] == 2
-    assert plan["partitions"]["train"]["versions"] == 98 and plan["partitions"]["test"]["versions"] == 29
+    assert plan["first_prediction_origin_date"] == "2024-01-03" and plan["last_prediction_origin_date"] == "2024-06-08"
+    assert [plan["partitions"][name]["versions"] for name in ("train", "validation", "test")] == [97, 29, 30]
+    assert plan["versions_with_boundary_padded_targets"] == 1 and plan["versions_with_context_padding"] == 3
     assert report["pairs_per_training_update"] == plan["partitions"]["train"]["eligible_versions_with_targets"]
     dry = report["dry_run"]
     assert dry["versions_executed"] == 3 and [c["Z_shape"] for c in dry["chunks"]] == [[1, 2, 15, 6], [1, 1, 15, 6]]
@@ -59,18 +64,17 @@ def test_full_command_workflow(workflow, capsys):
     inspect_path = tmp / "inspect.json"
     assert main([
         "inspect-versions", "--dataset", str(gen), "--config", str(config_path), "--show", "2", "--csv", str(csv_path),
-        "--compare-candidates", "--counts-only", "--report", str(inspect_path),
+        "--counts-only", "--report", str(inspect_path),
     ]) == 0
     out = capsys.readouterr().out
-    assert "first and last 2 of 158" in out and "candidate schedules" in out and "2024-" not in out
+    assert "first and last 2 of 158" in out and "2024-" not in out and "candidate" not in out
     with open(csv_path, newline="") as handle:
         rows = list(csv.DictReader(handle))
-    assert len(rows) == 158 and rows[0]["cutoff_date"] == "2024-01-01" and rows[0]["prediction_origin_date"] == "2024-01-02"
+    assert len(rows) == 158 and rows[0]["cutoff_date"] == "2024-01-02" and rows[0]["prediction_origin_date"] == "2024-01-03"
+    assert (rows[0]["context_valid_slots"], rows[0]["context_padding_slots"]) == ("2", "3")  # left-aligned first P days
+    assert rows[-1]["target_padding_slots"] == "1" and rows[-1]["partition"] == "test"
     inspection = json.loads(inspect_path.read_text())
-    candidates = inspection["candidate_schedules"]
-    assert len(candidates) == 24
-    ours = [c for c in candidates if (c["first_origin"], c["step"], c["context"], c["final_interval"]) == tuple(CANDIDATE.to_dict().values())]
-    assert ours[0]["V"] == 158 and ours[0]["train_eligible"] == plan["partitions"]["train"]["eligible_versions"]
+    assert inspection["version_plan"]["version_policy"] == schedule_metadata(5, 2) and "candidate_schedules" not in inspection
 
     run = tmp / "run"
     assert main(["train", "--config", str(config_path), "--output-dir", str(run)]) == 0
@@ -89,10 +93,10 @@ def test_full_command_workflow(workflow, capsys):
     ]) == 0
     evaluation = json.loads(eval_path.read_text())
     assert set(evaluation["results"]) == {"test"}
-    assert evaluation["results"]["test"]["aggregate"]["observed_targets"] == 135
-    assert evaluation["results"]["test"]["aggregate"]["versions"] == 29
+    assert evaluation["results"]["test"]["aggregate"]["observed_targets"] == 137
+    assert evaluation["results"]["test"]["aggregate"]["versions"] == 30
     assert len(evaluation["results"]["test"]["per_signal"]) == 3
-    assert sum(s["observed_targets"] for s in evaluation["results"]["test"]["per_signal"]) == 135
+    assert sum(s["observed_targets"] for s in evaluation["results"]["test"]["per_signal"]) == 137
     assert main([
         "evaluate", "--checkpoint", str(run / "checkpoint_last.pt"),
         "--first-target-date", "2024-05-10", "--last-target-date", "2024-06-08",
@@ -115,14 +119,14 @@ def test_full_command_workflow(workflow, capsys):
         versions = list(csv.DictReader(handle))
     assert features.shape == (1, 158, 15, 6) == tuple(manifest["features_shape"])
     assert input_mask.shape == (1, 158, 3, 5) and token_mask.shape == (1, 158, 15) and origins.shape == (1, 158)
-    assert versions[0]["prediction_origin_date"] == "2024-01-02" and versions[-1]["prediction_origin_date"] == "2024-06-07"
+    assert versions[0]["prediction_origin_date"] == "2024-01-03" and versions[-1]["prediction_origin_date"] == "2024-06-08"
     assert manifest["compatibility"]["same_dataset_generation_as_training"] is True
     assert manifest["semantics"].startswith("Version-context features")
-    assert manifest["version_policy"]["confirmed"] is False
+    assert manifest["version_policy"] == schedule_metadata(5, 2)
 
     module, _ = load_feature_export(export)
     data = load_dataset(gen)
-    timeline = build_timeline(data, fixture_net(), CANDIDATE, None, torch.float32)
+    timeline = build_timeline(data, fixture_net(), None, torch.float32)
     single = timeline.tensors([10])
     with torch.no_grad():
         z = module(single["x"][None], single["x_mask"][None])
@@ -143,9 +147,9 @@ def test_full_command_workflow(workflow, capsys):
     ]) == 0
     st = np.load(out2 / "features.npy", allow_pickle=False)
     ids = np.load(out2 / "version_id.npy", allow_pickle=False)[0]
-    assert st.shape == (1, 10, 3, 5, 6) and ids.tolist() == list(range(30, 40))
+    assert st.shape == (1, 10, 3, 5, 6) and ids.tolist() == list(range(29, 39))  # origin rows 31..40 = id + P
     np.testing.assert_allclose(
-        st[0], tokens_to_signal_time(torch.from_numpy(features[:, 30:40]), 3, 5)[0].numpy(), rtol=1e-5, atol=1e-6
+        st[0], tokens_to_signal_time(torch.from_numpy(features[:, 29:39]), 3, 5)[0].numpy(), rtol=1e-5, atol=1e-6
     )
 
     assert main(["resources", "--config", str(config_path), "--pairs", "4", "--history-values", "5", "30"]) == 0
@@ -167,6 +171,12 @@ def test_cli_errors_are_reported_cleanly(workflow, capsys):
     old_path.write_text(json.dumps(old))
     assert main(["inspect-versions", "--dataset", str(gen), "--config", str(old_path)]) == 2
     assert "superseded window loader" in capsys.readouterr().err
+    old["format"] = "patternmash_network.run_config.v2"
+    old_path.write_text(json.dumps(old))
+    assert main(["inspect-versions", "--dataset", str(gen), "--config", str(old_path)]) == 2
+    assert "unconfirmed candidate version schedule" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # there are no candidate schedules left to compare
+        main(["inspect-versions", "--dataset", str(gen), "--config", str(config_path), "--compare-candidates"])
     run = tmp / "run"
     assert main(["train", "--config", str(config_path), "--output-dir", str(run)]) == 0
     assert main(["train", "--config", str(config_path), "--output-dir", str(run)]) == 2  # never overwrite a run
@@ -184,7 +194,8 @@ def test_smoke_test_command(tmp_path, capsys):
     assert main(["smoke-test", "--workdir", str(workdir)]) == 0
     report = json.loads((workdir / "smoke_report.json").read_text())
     assert report["checks"] and all(check["passed"] for check in report["checks"])
-    assert report["version_schedule_status"].startswith("UNCONFIRMED")
+    assert report["version_rule"] == SCHEDULE_RULE
+    assert any(check["check"].startswith("V = max(0, D - P)") for check in report["checks"])
     assert "EXPLICITLY SYNTHETIC" in capsys.readouterr().out
 
 

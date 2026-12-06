@@ -1,21 +1,36 @@
 """Authoritative logical-version planner and per-version tensors.
 
-A *version* is one logical observation of a canonical ``[D, S]`` timeline at one
-forecast cutoff. The plan is generated automatically from the timeline length
-``D``, the prediction length ``P`` and the scheduling policy; ``V`` is the length
-of that plan. ``V`` is never a configuration value, a batch size or a window
-count chosen by hand, and ``T`` (``d_model``) only limits how many calendar days a
-version can see - it is never used as a version stride or a cap on ``V``.
+A *version* is one logical observation of a canonical ``[D, S]`` timeline: an
+independent feature reveal under its own temporal visibility state. The plan is
+generated from the timeline length ``D`` and the prediction length ``P = d_p`` by
+the CONFIRMED scheduling rule (user decision, 2026-12-06); ``V`` is the length of
+that plan. ``V`` is never a configuration value, a batch size or a window count,
+and ``T`` (``d_model``) only limits how many calendar days one version can see.
+
+Confirmed rule (zero-based rows)::
+
+    prediction origins  o = P, P+1, ..., D-1 (one calendar day apart)   V = max(0, D - P)
+    history             rows [max(0, o - T), o) in chronological order from input slot 0
+                        (left-aligned); the remaining slots are zero-padded and masked;
+                        once o > T only the most recent T rows are kept (rolling context)
+    targets             rows [o, o + P); positions past row D-1 are zero-padded with
+                        M_Y = False (the incomplete final interval is retained)
+
+The first version (``o = P``) observes the first ``P`` calendar-day positions and
+predicts the next ``P``. Consecutive versions overlap by design: each is computed
+independently, and overlapping prediction targets are never deduplicated. ``V``
+does not depend on ``d_model``, observation sparsity, batch size or execution
+chunking; empty or training-ineligible versions keep their place in the plan.
 
 For every version ``v`` the plan records
 
-* ``prediction_origin[v]`` - row index of the FIRST predicted calendar day (the
-  last visible day, the *cutoff*, is the calendar day before it);
+* ``prediction_origin[v]`` - row of the FIRST predicted calendar day (the last
+  visible day, the *cutoff*, is the calendar day before it);
 * ``input_rows[v, t]`` for the ``T`` input slots - canonical row, or ``-1`` for
-  explicit padding before the timeline starts;
-* ``input_visible[v, t]`` - the slot maps to a row dated before the origin;
+  the padding that follows the history;
+* ``input_visible[v, t]`` - the slot holds a row dated before the origin;
 * ``target_rows[v, p]`` for the ``P`` prediction slots - canonical row, or ``-1``
-  for explicit boundary padding past the timeline end.
+  for boundary padding past the timeline end.
 
 Tensors are then built per version, never broadcast across versions::
 
@@ -23,15 +38,6 @@ Tensors are then built per version, never broadcast across versions::
     X[b,v,s,t]   = source value if M_X else 0
     M_Y[b,v,s,p] = valid_target_slot[b,v,p] & observed[row, s]      (separately)
     Y[b,v,s,p]   = source value if M_Y else 0
-
-SCHEDULING STATUS. The exact first prediction origin, the progression of
-origins, the placement of the context in the ``T`` slots and the treatment of an
-incomplete final prediction interval could not be recovered from repository
-history or recorded user decisions. They are therefore explicit, mandatory
-fields of :class:`SchedulePolicy` with no defaults, every candidate value is
-documented below, and ``CONFIRMED_SCHEDULE`` stays ``None`` until the user
-confirms the rule. Plans built from an unconfirmed policy say so in every report,
-checkpoint and export.
 """
 
 from __future__ import annotations
@@ -50,57 +56,44 @@ from .config import positive_int
 from .splits import DateRange, SplitSpec
 
 __all__ = [
-    "CONFIRMED_SCHEDULE",
-    "CONTEXT_PLACEMENTS",
     "EMPTY_HISTORY_POLICY",
-    "FINAL_INTERVAL_POLICIES",
-    "FIRST_ORIGINS",
-    "ORIGIN_STEPS",
     "PARTITION_BOUNDARY_POLICY",
+    "SCHEDULE_DEFINITIONS",
     "SCHEDULE_FORMAT",
+    "SCHEDULE_RULE",
     "PartitionAssignment",
-    "SchedulePolicy",
     "VersionBatch",
     "VersionPlan",
     "VersionStatistics",
     "VersionedTimeline",
     "assign_partitions",
+    "check_schedule_metadata",
     "plan_summary",
     "plan_versions",
+    "schedule_metadata",
     "to_model_tensors",
     "verify_plan",
     "version_rows",
     "version_statistics",
 ]
 
-SCHEDULE_FORMAT = "patternmash_network.version_schedule.v1"
-
-# Candidate values of the four unresolved scheduling choices (documented, none default).
-FIRST_ORIGINS: dict[str, str] = {
-    "day_0": "the first version predicts the first P days of the timeline (prediction_origin = row 0); "
-    "its context holds no visible day",
-    "day_1": "prediction_origin of the first version is row 1 (it sees exactly one calendar day)",
-    "day_P": "prediction_origin of the first version is row P (the first P calendar days are its context)",
+SCHEDULE_FORMAT = "patternmash_network.version_schedule.v2"
+SCHEDULE_RULE = "origins_P_to_D-1_daily.left_aligned_rolling_history.padded_final_targets"
+SCHEDULE_DECISION = "confirmed by the user on 2026-12-06"
+SCHEDULE_DEFINITIONS: dict[str, str] = {
+    "prediction_origins": "o = P, P+1, ..., D-1 (zero-based rows, one calendar day apart); the first version "
+    "observes the first P calendar-day positions and predicts the next P",
+    "V": "max(0, D - P), the length of the generated plan; independent of d_model, observation sparsity, batch "
+    "size and execution chunk size; empty or training-ineligible versions keep their place",
+    "history": "rows [max(0, o - T), o) placed in chronological order from input slot 0 (left-aligned); the "
+    "remaining slots are zero-padded and masked; once o > T only the most recent T rows are kept (rolling context)",
+    "targets": "rows [o, o + P); positions past the last row are zero-padded with M_Y = False (the incomplete "
+    "final interval is retained)",
+    "prediction_origin": "row index / date of the first predicted calendar day; the cutoff (last visible day) "
+    "is the calendar day before it",
+    "overlap": "consecutive versions overlap by design; each is an independent feature reveal under its own "
+    "visibility state, computed separately; overlapping prediction targets are never deduplicated",
 }
-ORIGIN_STEPS: dict[str, str] = {
-    "daily": "consecutive prediction origins are one calendar day apart (overlapping prediction intervals)",
-    "P_days": "consecutive prediction origins are P calendar days apart (contiguous, non-overlapping intervals)",
-}
-CONTEXT_PLACEMENTS: dict[str, str] = {
-    "ending_at_cutoff": "the T input slots are the T calendar days before prediction_origin, rows [o-T, o); "
-    "every in-range slot is visible; slots before the timeline start are padding",
-    "ending_at_interval_end": "the T input slots end on the last day of the prediction interval, rows "
-    "[o+P-T, o+P); the final P slots (the interval itself) are invisible and masked; requires T > P",
-}
-FINAL_INTERVAL_POLICIES: dict[str, str] = {
-    "drop": "only versions whose complete P-day prediction interval lies inside the timeline (o <= D-P)",
-    "pad": "versions continue while the interval starts inside the timeline (o <= D-1); target slots after "
-    "the last day are explicit boundary padding with M_Y = False",
-}
-
-# No scheduling rule has been confirmed by the user. Once it is, set this to the
-# confirmed SchedulePolicy (and pin it with a dedicated test).
-CONFIRMED_SCHEDULE: SchedulePolicy | None = None
 
 # Accepted policies recovered from the user's Session B specification.
 EMPTY_HISTORY_POLICY = (
@@ -120,95 +113,36 @@ _BLOCK_CROSSING = -2
 _BLOCK_NO_TARGET = -3
 
 
-# ============================================================================ policy
-@dataclass(frozen=True)
-class SchedulePolicy:
-    """The four scheduling choices. Every field is mandatory; there are no defaults."""
+# ============================================================================ schedule metadata
+def schedule_metadata(T: int, P: int) -> dict[str, Any]:  # noqa: N803 - specification symbols
+    """Version-generation policy recorded in checkpoints, exports, extractions and reports."""
+    return {
+        "format": SCHEDULE_FORMAT,
+        "rule": SCHEDULE_RULE,
+        "confirmed": True,
+        "decision": SCHEDULE_DECISION,
+        "T": int(T),
+        "P": int(P),
+        "definitions": dict(SCHEDULE_DEFINITIONS),
+        "empty_history": EMPTY_HISTORY_POLICY,
+        "partition_boundary": PARTITION_BOUNDARY_POLICY,
+    }
 
-    first_prediction_origin: str
-    origin_step: str
-    context_placement: str
-    incomplete_final_interval: str
 
-    def __post_init__(self) -> None:
-        for name, allowed in (
-            ("first_prediction_origin", FIRST_ORIGINS),
-            ("origin_step", ORIGIN_STEPS),
-            ("context_placement", CONTEXT_PLACEMENTS),
-            ("incomplete_final_interval", FINAL_INTERVAL_POLICIES),
-        ):
-            value = getattr(self, name)
-            if not isinstance(value, str) or value not in allowed:
-                raise ValueError(f"SchedulePolicy.{name} must be one of {sorted(allowed)}, got {value!r}")
-
-    @property
-    def confirmed(self) -> bool:
-        return CONFIRMED_SCHEDULE is not None and self == CONFIRMED_SCHEDULE
-
-    @property
-    def status(self) -> str:
-        return "CONFIRMED" if self.confirmed else "UNCONFIRMED (scheduling rule pending user decision)"
-
-    def first_origin_row(self, P: int) -> int:  # noqa: N803 - specification symbol
-        return {"day_0": 0, "day_1": 1, "day_P": P}[self.first_prediction_origin]
-
-    def step_days(self, P: int) -> int:  # noqa: N803
-        return {"daily": 1, "P_days": P}[self.origin_step]
-
-    def to_dict(self) -> dict[str, str]:
-        return {
-            "first_prediction_origin": self.first_prediction_origin,
-            "origin_step": self.origin_step,
-            "context_placement": self.context_placement,
-            "incomplete_final_interval": self.incomplete_final_interval,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SchedulePolicy:
-        if not isinstance(data, Mapping):
-            raise TypeError("versions.schedule must be a mapping")
-        keys = {"first_prediction_origin", "origin_step", "context_placement", "incomplete_final_interval"}
-        unknown = sorted(set(data) - keys)
-        if unknown:
-            hint = ""
-            if {"stride", "V", "versions", "num_versions"} & set(unknown):
-                hint = " (V is derived from the timeline and prediction schedule; it has no stride or count setting)"
-            raise ValueError(f"versions.schedule: unknown key(s) {unknown}{hint}")
-        missing = sorted(keys - set(data))
-        if missing:
-            raise ValueError(
-                f"versions.schedule: missing key(s) {missing}; every scheduling choice is explicit "
-                "(no default exists because the rule has not been confirmed)"
-            )
-        return cls(**{key: data[key] for key in keys})
-
-    def describe(self) -> str:
-        return (
-            f"first_prediction_origin={self.first_prediction_origin}, origin_step={self.origin_step}, "
-            f"context_placement={self.context_placement}, incomplete_final_interval={self.incomplete_final_interval}"
+def check_schedule_metadata(meta: Any, *, T: int, P: int, source: str) -> None:  # noqa: N803
+    """Require that a saved file was produced under the confirmed rule with the network's T and P."""
+    rule = meta.get("rule") if isinstance(meta, Mapping) else None
+    if not isinstance(meta, Mapping) or meta.get("format") != SCHEDULE_FORMAT or rule != SCHEDULE_RULE:
+        found = (meta.get("schedule") or rule or meta.get("format")) if isinstance(meta, Mapping) else meta
+        raise ValueError(
+            f"{source} was produced under a different version schedule ({found!r}). Only the confirmed rule "
+            f"{SCHEDULE_RULE!r} is supported; versions are never reinterpreted - retrain"
         )
-
-    def metadata(self, T: int, P: int) -> dict[str, Any]:  # noqa: N803
-        """Version-generation policy recorded in checkpoints, exports and reports."""
-        return {
-            "format": SCHEDULE_FORMAT,
-            "schedule": self.to_dict(),
-            "confirmed": self.confirmed,
-            "status": self.status,
-            "T": int(T),
-            "P": int(P),
-            "definitions": {
-                "first_prediction_origin": FIRST_ORIGINS[self.first_prediction_origin],
-                "origin_step": ORIGIN_STEPS[self.origin_step],
-                "context_placement": CONTEXT_PLACEMENTS[self.context_placement],
-                "incomplete_final_interval": FINAL_INTERVAL_POLICIES[self.incomplete_final_interval],
-                "prediction_origin": "row index / date of the first predicted calendar day; the cutoff (last "
-                "visible day) is the calendar day before it",
-                "V": "length of the generated plan (derived, never configured)",
-            },
-            "empty_history": EMPTY_HISTORY_POLICY,
-            "partition_boundary": PARTITION_BOUNDARY_POLICY,
-        }
+    if meta.get("T") != T or meta.get("P") != P:
+        raise ValueError(
+            f"{source}: version_policy T/P = ({meta.get('T')}, {meta.get('P')}) disagree with the network "
+            f"configuration (T={T}, P={P})"
+        )
 
 
 # ============================================================================ plan
@@ -220,12 +154,11 @@ def _ordinals(dates: Sequence[dt.date]) -> np.ndarray:
 class VersionPlan:
     """The logical version schedule of one canonical timeline (read-only arrays)."""
 
-    policy: SchedulePolicy
     T: int
     P: int
     dates: tuple[dt.date, ...]
     prediction_origin: np.ndarray  # [V] int64, row of the first predicted day
-    input_rows: np.ndarray  # [V, T] int64, -1 = padding
+    input_rows: np.ndarray  # [V, T] int64, -1 = padding after the history
     input_valid: np.ndarray  # [V, T] bool
     input_visible: np.ndarray  # [V, T] bool
     target_rows: np.ndarray  # [V, P] int64, -1 = boundary padding
@@ -244,6 +177,11 @@ class VersionPlan:
         """Stable IDs: the position in the deterministic plan (0..V-1)."""
         return np.arange(self.V, dtype=np.int64)
 
+    @property
+    def history_length(self) -> np.ndarray:
+        """[V] number of history slots (= min(T, prediction_origin))."""
+        return self.input_valid.sum(axis=1)
+
     def calendar_date(self, row: int) -> dt.date:
         """Calendar date of a (possibly out-of-range) row position."""
         return self.dates[0] + dt.timedelta(days=int(row))
@@ -255,16 +193,11 @@ class VersionPlan:
         """Last visible calendar day (the day before ``prediction_origin``)."""
         return self.calendar_date(int(self.prediction_origin[v]) - 1)
 
-    def input_slot_rows(self, v: int) -> np.ndarray:
-        """Calendar row position of each input slot, including padding positions (may be < 0)."""
-        offset = 0 if self.policy.context_placement == "ending_at_cutoff" else self.P
-        return int(self.prediction_origin[v]) - self.T + offset + np.arange(self.T)
-
     def fingerprint(self) -> str:
         digest = hashlib.sha256()
         header = {
             "format": SCHEDULE_FORMAT,
-            "policy": self.policy.to_dict(),
+            "rule": SCHEDULE_RULE,
             "T": self.T,
             "P": self.P,
             "D": self.D,
@@ -284,10 +217,8 @@ class VersionPlan:
         return idx
 
 
-def plan_versions(dates: Sequence[dt.date], *, T: int, P: int, policy: SchedulePolicy) -> VersionPlan:  # noqa: N803
-    """Generate the logical version plan from the full timeline, ``P`` and the policy."""
-    if not isinstance(policy, SchedulePolicy):
-        raise TypeError(f"policy must be a SchedulePolicy, got {type(policy).__name__}")
+def plan_versions(dates: Sequence[dt.date], *, T: int, P: int) -> VersionPlan:  # noqa: N803
+    """Generate the logical version plan of a timeline under the confirmed rule (``V = max(0, D - P)``)."""
     T = positive_int("T (d_model)", T)  # noqa: N806
     P = positive_int("P (d_p)", P)  # noqa: N806
     dates = tuple(dates)
@@ -297,78 +228,92 @@ def plan_versions(dates: Sequence[dt.date], *, T: int, P: int, policy: ScheduleP
     ordinals = _ordinals(dates)
     if not np.array_equal(ordinals - ordinals[0], np.arange(D)):
         raise ValueError("timeline dates must be consecutive calendar days in ascending order (gaps are empty rows)")
-    if policy.context_placement == "ending_at_interval_end" and T <= P:
-        raise ValueError(f"context_placement=ending_at_interval_end needs T > P (got T={T}, P={P}): "
-                         "otherwise no slot could ever be visible")
 
-    first = policy.first_origin_row(P)
-    step = policy.step_days(P)
-    last = D - P if policy.incomplete_final_interval == "drop" else D - 1
-    origins = np.arange(first, last + 1, step, dtype=np.int64)
-    if origins.size == 0:
-        raise ValueError(
-            f"the timeline (D={D} days) generates no versions for P={P} under [{policy.describe()}]"
-        )
-
-    offset = 0 if policy.context_placement == "ending_at_cutoff" else P
-    rows = origins[:, None] - T + offset + np.arange(T, dtype=np.int64)[None, :]
-    input_valid = (rows >= 0) & (rows < D)
+    origins = np.arange(P, D, dtype=np.int64)  # o = P .. D-1; empty when D <= P
+    start = np.maximum(origins - T, 0)  # first history row (rolling once o > T)
+    slots = np.arange(T, dtype=np.int64)[None, :]
+    input_valid = slots < (origins - start)[:, None]  # left-aligned: history fills slots 0 .. min(o, T) - 1
+    rows = start[:, None] + slots
     input_visible = input_valid & (rows < origins[:, None])
     input_rows = np.where(input_valid, rows, _NO_ROW)
     trows = origins[:, None] + np.arange(P, dtype=np.int64)[None, :]
-    target_valid = trows < D
+    target_valid = trows < D  # the incomplete final interval is retained with padded slots
     target_rows = np.where(target_valid, trows, _NO_ROW)
     for array in (origins, input_rows, input_valid, input_visible, target_rows, target_valid):
         array.setflags(write=False)
-    plan = VersionPlan(policy, T, P, dates, origins, input_rows, input_valid, input_visible, target_rows, target_valid)
+    plan = VersionPlan(T, P, dates, origins, input_rows, input_valid, input_visible, target_rows, target_valid)
     verify_plan(plan)
     return plan
 
 
 def verify_plan(plan: VersionPlan) -> None:
-    """Independent calendar check of the plan's row/date mappings.
+    """Independent calendar check of a plan against the confirmed rule.
 
-    Recomputes everything from calendar dates (not from the planner's masks):
-    visible input dates precede the prediction origin, hidden in-range input
-    dates do not, valid target dates are the P consecutive days starting at the
-    origin, and padded target slots really lie after the timeline end.
+    Everything is re-derived from calendar ordinals rather than from the
+    planner's arithmetic: the origins are the consecutive days from the
+    ``(P+1)``-th day to the last day (``V = max(0, D - P)``); each version's valid
+    input slots form a prefix (left alignment) holding the consecutive days that
+    end on the cutoff, ``min(T, days before the origin)`` of them; all of them are
+    visible and none is dated at or after the origin; valid targets are the ``P``
+    days from the origin, and padded target slots are exactly those after the last day.
     """
     ordinals = _ordinals(plan.dates)
-    start = int(ordinals[0])
-    origin_ord = start + plan.prediction_origin.astype(np.int64)  # from the origin row, via the calendar
-    if plan.V > 1 and not np.all(np.diff(plan.prediction_origin) > 0):
-        raise AssertionError("prediction origins must be strictly increasing (stable version IDs)")
+    first, last = int(ordinals[0]), int(ordinals[-1])
+    D, T, P, V = plan.D, plan.T, plan.P, plan.V  # noqa: N806
+    if V != max(0, D - P):
+        raise AssertionError(f"V={V} but the confirmed rule generates max(0, D - P) = {max(0, D - P)} versions")
+    shapes = {
+        "input_rows": (plan.input_rows.shape, (V, T)),
+        "input_valid": (plan.input_valid.shape, (V, T)),
+        "input_visible": (plan.input_visible.shape, (V, T)),
+        "target_rows": (plan.target_rows.shape, (V, P)),
+        "target_valid": (plan.target_valid.shape, (V, P)),
+    }
+    for name, (found, expected) in shapes.items():
+        if found != expected:
+            raise AssertionError(f"{name} has shape {found}, expected {expected}")
+    if V == 0:
+        return
+    if np.any(plan.prediction_origin < 0) or np.any(plan.prediction_origin >= D):
+        raise AssertionError("a prediction origin lies outside the timeline")
+    origin_ord = ordinals[plan.prediction_origin]
+    if origin_ord[0] != first + P or origin_ord[-1] != last or np.any(np.diff(origin_ord) != 1):
+        raise AssertionError("prediction origins are not the consecutive days from the (P+1)-th day to the last day")
 
     rows = plan.input_rows
-    in_range = rows >= 0
-    if not np.array_equal(in_range, plan.input_valid):
+    valid = rows >= 0
+    if not np.array_equal(valid, plan.input_valid):
         raise AssertionError("input_valid disagrees with the row mapping")
-    row_ord = np.where(in_range, ordinals[np.clip(rows, 0, None)], 0)
-    before_origin = in_range & (row_ord < origin_ord[:, None])
-    if np.any(plan.input_visible & ~before_origin):
-        raise AssertionError("a visible input slot is dated at or after its prediction origin")
-    if np.any(before_origin & ~plan.input_visible):
-        raise AssertionError("an in-range input slot dated before the origin is hidden")
-    slot_rows = np.stack([plan.input_slot_rows(v) for v in range(plan.V)]) if plan.V else rows
-    if np.any(in_range & (rows != slot_rows)):
-        raise AssertionError("input slots are not consecutive calendar days")
-    if np.any(~in_range & (slot_rows >= 0) & (slot_rows < plan.D)):
-        raise AssertionError("an in-range calendar day was padded in an input slot")
+    if np.any(rows >= D):
+        raise AssertionError("an input slot maps past the timeline end")
+    if np.any(~valid[:, :-1] & valid[:, 1:]):
+        raise AssertionError("padding precedes history: inputs are not left-aligned")
+    n_valid = valid.sum(axis=1)
+    if np.any(n_valid != np.minimum(origin_ord - first, T)):
+        raise AssertionError("history length is not min(T, number of days before the origin)")
+    row_ord = np.where(valid, ordinals[np.clip(rows, 0, D - 1)], 0)
+    expected_ord = origin_ord[:, None] - n_valid[:, None] + np.arange(T)[None, :]
+    if np.any(valid & (row_ord != expected_ord)):
+        raise AssertionError("history slots are not the consecutive days ending at the cutoff, from slot 0")
+    if np.any(plan.input_visible & ~valid):
+        raise AssertionError("a padding slot is marked visible")
+    if np.any(valid & (row_ord >= origin_ord[:, None])):
+        raise AssertionError("a history slot is dated at or after its prediction origin")
+    if np.any(valid & ~plan.input_visible):
+        raise AssertionError("a history slot dated before the origin is hidden")
 
     trows = plan.target_rows
-    t_in = trows >= 0
-    if not np.array_equal(t_in, plan.target_valid):
+    t_valid = trows >= 0
+    if not np.array_equal(t_valid, plan.target_valid):
         raise AssertionError("target_valid disagrees with the row mapping")
-    expected = origin_ord[:, None] + np.arange(plan.P)[None, :]
-    t_ord = np.where(t_in, ordinals[np.clip(trows, 0, None)], 0)
-    if np.any(t_in & (t_ord != expected)):
+    if np.any(trows >= D):
+        raise AssertionError("a target slot maps past the timeline end")
+    expected_t = origin_ord[:, None] + np.arange(P)[None, :]
+    t_ord = np.where(t_valid, ordinals[np.clip(trows, 0, D - 1)], 0)
+    if np.any(t_valid & (t_ord != expected_t)):
         raise AssertionError("valid target dates are not the P consecutive days starting at the origin")
-    if np.any(t_in & ((t_ord < origin_ord[:, None]) | (t_ord >= origin_ord[:, None] + plan.P))):
-        raise AssertionError("a valid target date lies outside its prediction interval")
-    if np.any(~t_in & (expected <= int(ordinals[-1]))):
-        raise AssertionError("a target slot inside the timeline was padded")
-    if plan.policy.incomplete_final_interval == "drop" and not t_in.all():
-        raise AssertionError("incomplete_final_interval=drop produced a padded target slot")
+    if not np.array_equal(t_valid, expected_t <= last):
+        raise AssertionError("target padding does not match the timeline end (the final interval is retained, padded)")
 
 
 # ============================================================================ partitions
@@ -694,16 +639,16 @@ def version_rows(
     rows = []
     for v in range(plan.V):
         o = int(plan.prediction_origin[v])
-        slot_rows = plan.input_slot_rows(v)
+        history = int(plan.input_valid[v].sum())
         valid_t = plan.target_rows[v][plan.target_valid[v]]
         record: dict[str, Any] = {
             "version_id": v,
             "prediction_origin_row": o,
             "prediction_origin_date": _date(plan, o),
             "cutoff_date": _date(plan, o - 1),
-            "context_first_slot_date": _date(plan, int(slot_rows[0])),
-            "context_last_slot_date": _date(plan, int(slot_rows[-1])),
-            "context_valid_slots": int(plan.input_valid[v].sum()),
+            "context_first_date": _date(plan, int(plan.input_rows[v, 0])) if history else "",
+            "context_last_date": _date(plan, int(plan.input_rows[v, history - 1])) if history else "",
+            "context_valid_slots": history,
             "context_visible_slots": int(plan.input_visible[v].sum()),
             "context_padding_slots": int((~plan.input_valid[v]).sum()),
             "target_first_date": _date(plan, o),
@@ -732,21 +677,23 @@ def plan_summary(
     plan: VersionPlan, stats: VersionStatistics | None = None, assignment: PartitionAssignment | None = None
 ) -> dict[str, Any]:
     """Inspection report of a plan: derived V, cutoffs, date ranges and counts (no values)."""
+    has = plan.V > 0
+    visible = plan.input_visible.sum(axis=1)
     summary: dict[str, Any] = {
-        "version_policy": plan.policy.metadata(plan.T, plan.P),
+        "version_policy": schedule_metadata(plan.T, plan.P),
         "D_days": plan.D,
         "T_context_slots": plan.T,
         "P_prediction_slots": plan.P,
         "V_derived": plan.V,
-        "first_prediction_origin_date": plan.origin_date(0).isoformat(),
-        "last_prediction_origin_date": plan.origin_date(plan.V - 1).isoformat(),
-        "first_cutoff_date": plan.cutoff_date(0).isoformat(),
-        "last_cutoff_date": plan.cutoff_date(plan.V - 1).isoformat(),
+        "first_prediction_origin_date": plan.origin_date(0).isoformat() if has else None,
+        "last_prediction_origin_date": plan.origin_date(plan.V - 1).isoformat() if has else None,
+        "first_cutoff_date": plan.cutoff_date(0).isoformat() if has else None,
+        "last_cutoff_date": plan.cutoff_date(plan.V - 1).isoformat() if has else None,
         "versions_with_context_padding": int((~plan.input_valid).any(axis=1).sum()),
         "versions_with_boundary_padded_targets": int((~plan.target_valid).any(axis=1).sum()),
         "visible_slots_per_version": {
-            "min": int(plan.input_visible.sum(1).min()),
-            "max": int(plan.input_visible.sum(1).max()),
+            "min": int(visible.min()) if has else None,
+            "max": int(visible.max()) if has else None,
         },
         "plan_fingerprint": plan.fingerprint(),
     }

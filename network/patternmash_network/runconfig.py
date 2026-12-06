@@ -1,15 +1,14 @@
-"""Explicit run configuration files (JSON or TOML), format ``run_config.v2``.
+"""Explicit run configuration files (JSON or TOML), format ``run_config.v3``.
 
-Every run parameter — architecture, version schedule, split boundaries,
-optimizer settings, execution chunking, device, dtype, seed and dataset path —
-is an explicit value; missing keys are errors rather than silent defaults.
-``model.signal`` may be the string ``"infer"``: S is then taken from the
-dataset's ``features.csv`` and the resolved value is recorded.
+Every run parameter — architecture, split boundaries, optimizer settings,
+execution chunking, device, dtype, seed and dataset path — is an explicit value;
+missing keys are errors rather than silent defaults. ``model.signal`` may be the
+string ``"infer"``: S is then taken from the dataset's ``features.csv`` and the
+resolved value is recorded.
 
-There is no version count, window stride or window batch size: ``V`` is derived
-by the version planner from the timeline, ``P`` and ``versions.schedule``. While
-no schedule has been confirmed by the user, a configuration must set
-``versions.acknowledge_unconfirmed_schedule: true`` to use one.
+There is no version schedule, version count, window stride or window batch size
+to configure: the version planner applies the confirmed scheduling rule, so
+``V = max(0, D - P)`` follows from the timeline and ``model.prediction.d_p``.
 ``execution.version_chunk_size`` only bounds memory.
 
 Relative paths inside a configuration file resolve against the file's directory.
@@ -31,7 +30,7 @@ import torch
 from .config import NetworkConfig, positive_int
 from .splits import SplitSpec
 from .synthetic import SyntheticSpec
-from .versions import SchedulePolicy
+from .versions import SCHEDULE_RULE
 
 __all__ = [
     "LEGACY_RUN_CONFIG_FORMATS",
@@ -45,8 +44,19 @@ __all__ = [
     "run_config_from_dict",
 ]
 
-RUN_CONFIG_FORMAT = "patternmash_network.run_config.v2"
-LEGACY_RUN_CONFIG_FORMATS = ("patternmash_network.run_config.v1",)
+RUN_CONFIG_FORMAT = "patternmash_network.run_config.v3"
+LEGACY_RUN_CONFIG_FORMATS = {
+    "patternmash_network.run_config.v1": (
+        "describe the superseded window loader (windows.stride, one window per batch item, V=1). Convert: remove "
+        "'windows', drop training.batch_size/eval_batch_size/shuffle, add training.eval_interval and "
+        "execution.version_chunk_size"
+    ),
+    "patternmash_network.run_config.v2": (
+        "selected an unconfirmed candidate version schedule (versions.schedule). The confirmed rule "
+        f"({SCHEDULE_RULE}) is fixed and not configurable. Convert: remove the 'versions' section"
+    ),
+}
+_SCHEDULE_KEYS = {"versions", "windows", "schedule", "stride", "V", "num_versions", "version_count"}
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
 
@@ -234,8 +244,6 @@ class RunConfig:
     description: str
     dataset_path: Path | None
     model: dict[str, Any]
-    schedule: SchedulePolicy
-    acknowledge_unconfirmed_schedule: bool
     splits: SplitSpec
     training: TrainingConfig
     execution: ExecutionConfig
@@ -263,10 +271,6 @@ class RunConfig:
             "description": self.description,
             "dataset": {"path": None if path is None else str(path)},
             "model": network.to_dict() if network is not None else self.model,
-            "versions": {
-                "schedule": self.schedule.to_dict(),
-                "acknowledge_unconfirmed_schedule": self.acknowledge_unconfirmed_schedule,
-            },
             "splits": self.splits.to_dict(),
             "training": self.training.to_dict(),
             "execution": self.execution.to_dict(),
@@ -277,31 +281,22 @@ class RunConfig:
         return out
 
 
-def _versions(data: Any) -> tuple[SchedulePolicy, bool]:
-    _keys("versions", data, ("schedule", "acknowledge_unconfirmed_schedule"))
-    policy = SchedulePolicy.from_dict(data["schedule"])
-    acknowledged = _bool("versions.acknowledge_unconfirmed_schedule", data["acknowledge_unconfirmed_schedule"])
-    if not policy.confirmed and not acknowledged:
-        raise ValueError(
-            f"versions.schedule [{policy.describe()}] is {policy.status}. The exact scheduling rule has not been "
-            "confirmed; set versions.acknowledge_unconfirmed_schedule to true to run with this explicit candidate "
-            "(it is recorded as unconfirmed in every output)"
-        )
-    return policy, acknowledged
-
-
 def run_config_from_dict(data: Mapping[str, Any], *, base_dir: Path | None = None, source: Path | None = None) -> RunConfig:
     if isinstance(data, Mapping) and data.get("format") in LEGACY_RUN_CONFIG_FORMATS:
         raise ValueError(
-            f"{data['format']!r} configurations describe the superseded window loader (windows.stride, one window "
-            f"per batch item, V=1). Convert to {RUN_CONFIG_FORMAT!r}: replace 'windows' by 'versions' "
-            "{schedule, acknowledge_unconfirmed_schedule}, drop training.batch_size/eval_batch_size/shuffle, add "
-            "training.eval_interval and execution.version_chunk_size"
+            f"{data['format']!r} configurations {LEGACY_RUN_CONFIG_FORMATS[data['format']]}; "
+            f"then set format to {RUN_CONFIG_FORMAT!r}"
+        )
+    if isinstance(data, Mapping) and _SCHEDULE_KEYS & set(data):
+        raise ValueError(
+            f"run configuration: {sorted(_SCHEDULE_KEYS & set(data))} cannot be configured. Versions follow the "
+            f"confirmed rule ({SCHEDULE_RULE}): V = max(0, D - P) is derived from the timeline and "
+            "model.prediction.d_p; there is no schedule, stride or count setting"
         )
     _keys(
         "run configuration",
         data,
-        ("format", "description", "dataset", "model", "versions", "splits", "training", "execution", "runtime"),
+        ("format", "description", "dataset", "model", "splits", "training", "execution", "runtime"),
         ("synthetic_data",),
     )
     if data["format"] != RUN_CONFIG_FORMAT:
@@ -325,13 +320,10 @@ def run_config_from_dict(data: Mapping[str, Any], *, base_dir: Path | None = Non
         NetworkConfig.from_dict(model)  # validate now
     else:
         NetworkConfig.from_dict({**model, "signal": 1})  # validate everything except S
-    schedule, acknowledged = _versions(data["versions"])
     return RunConfig(
         description=data["description"],
         dataset_path=dataset_path,
         model=model,
-        schedule=schedule,
-        acknowledge_unconfirmed_schedule=acknowledged,
         splits=SplitSpec.from_dict(data["splits"]),
         training=TrainingConfig.from_dict(data["training"]),
         execution=ExecutionConfig.from_dict(data["execution"]),

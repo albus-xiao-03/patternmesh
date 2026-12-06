@@ -5,6 +5,12 @@ preparation directory alongside it, which the end-to-end test invokes); the
 working tree is never modified. An unmutated control copy must pass first, so a
 mutation only counts as detected when the suite fails because of it.
 
+Planner mutations also remove the planner's own ``verify_plan`` call, so they are
+detected by the tests' expectations (calendar reference, brute-force tensors,
+pinned counts) rather than by the library's internal self-check; separate
+mutations weaken ``verify_plan`` itself. A mutation may replace several anchors
+(tuples of old and new texts).
+
     .venv/bin/python tools/mutation_check.py
 """
 
@@ -21,7 +27,17 @@ NETWORK_DIR = Path(__file__).resolve().parents[1]
 BASELINE_DIR = NETWORK_DIR.parent / "baseline"
 _IGNORE = shutil.ignore_patterns(".venv", "runs", "__pycache__", ".pytest_cache", "*.pyc")
 
-# (name, relative file, old text, new text)
+_VERIFY = "    verify_plan(plan)\n    return plan"  # the planner's self-check, removed by planner mutations
+_UNVERIFIED = "    return plan"
+
+
+def _planner(old: str | tuple[str, ...], new: str | tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    olds = (old,) if isinstance(old, str) else old
+    news = (new,) if isinstance(new, str) else new
+    return (*olds, _VERIFY), (*news, _UNVERIFIED)
+
+
+# (name, relative file, old text(s), new text(s))
 MUTATIONS = [
     # ---------------------------------------------------------------- feature / prediction subnets
     ("reversed temporal kernel", "patternmash_network/feature.py",
@@ -52,24 +68,46 @@ MUTATIONS = [
      "    return tuple(sorted(records, key=lambda r: r.feature_id))\n\n\ndef _parse_provenance"),
     ("hash check disabled", "patternmash_network/dataset.py",
      "if digest != manifest[\"sha256\"][name]:", "if False:"),
-    # ---------------------------------------------------------------- version planner
-    ("first origin day_1 shifted to row 2", "patternmash_network/versions.py",
-     'return {"day_0": 0, "day_1": 1, "day_P": P}[self.first_prediction_origin]',
-     'return {"day_0": 0, "day_1": 2, "day_P": P}[self.first_prediction_origin]'),
-    ("P_days step ignores P", "patternmash_network/versions.py",
-     'return {"daily": 1, "P_days": P}[self.origin_step]', 'return {"daily": 1, "P_days": 1}[self.origin_step]'),
-    ("drop keeps incomplete final intervals", "patternmash_network/versions.py",
-     'last = D - P if policy.incomplete_final_interval == "drop" else D - 1', "last = D - 1"),
-    ("origin day visible", "patternmash_network/versions.py",
-     "input_visible = input_valid & (rows < origins[:, None])", "input_visible = input_valid & (rows <= origins[:, None])"),
-    ("context shifted one day later", "patternmash_network/versions.py",
-     "rows = origins[:, None] - T + offset + np.arange(T, dtype=np.int64)[None, :]",
-     "rows = origins[:, None] - T + offset + 1 + np.arange(T, dtype=np.int64)[None, :]"),
+    # ---------------------------------------------------------------- version planner (confirmed rule)
+    ("first origin on day 1 instead of day P", "patternmash_network/versions.py",
+     *_planner("origins = np.arange(P, D, dtype=np.int64)", "origins = np.arange(1, D, dtype=np.int64)")),
+    ("origins P days apart instead of daily", "patternmash_network/versions.py",
+     *_planner("origins = np.arange(P, D, dtype=np.int64)", "origins = np.arange(P, D, P, dtype=np.int64)")),
+    ("incomplete final intervals dropped", "patternmash_network/versions.py",
+     *_planner("origins = np.arange(P, D, dtype=np.int64)", "origins = np.arange(P, D - P + 1, dtype=np.int64)")),
+    ("history right-aligned (padding before it)", "patternmash_network/versions.py",
+     *_planner(
+         ("input_valid = slots < (origins - start)[:, None]", "rows = start[:, None] + slots"),
+         ("input_valid = slots >= T - (origins - start)[:, None]", "rows = origins[:, None] - T + slots"),
+     )),
+    ("no rolling: the first T days kept", "patternmash_network/versions.py",
+     *_planner("start = np.maximum(origins - T, 0)", "start = np.zeros_like(origins)")),
+    ("history ends on the origin day (target leak)", "patternmash_network/versions.py",
+     *_planner(
+         ("rows = start[:, None] + slots", "input_visible = input_valid & (rows < origins[:, None])"),
+         ("rows = start[:, None] + 1 + slots", "input_visible = input_valid & (rows <= origins[:, None])"),
+     )),
     ("targets start at the cutoff", "patternmash_network/versions.py",
-     "trows = origins[:, None] + np.arange(P, dtype=np.int64)[None, :]",
-     "trows = origins[:, None] - 1 + np.arange(P, dtype=np.int64)[None, :]"),
-    ("invisible slots enter X", "patternmash_network/versions.py",
-     "x_mask = slot_valid[..., None] & slot_visible[..., None] & observed", "x_mask = slot_valid[..., None] & observed"),
+     *_planner("trows = origins[:, None] + np.arange(P, dtype=np.int64)[None, :]",
+               "trows = origins[:, None] - 1 + np.arange(P, dtype=np.int64)[None, :]")),
+    ("final-interval padding repeats the last day", "patternmash_network/versions.py",
+     *_planner(
+         ("target_valid = trows < D", "target_rows = np.where(target_valid, trows, _NO_ROW)"),
+         ("target_valid = trows >= 0", "target_rows = np.minimum(trows, D - 1)"),
+     )),
+    # ---------------------------------------------------------------- independent plan verification
+    ("verifier accepts any V", "patternmash_network/versions.py", "if V != max(0, D - P):", "if False:"),
+    ("verifier accepts right-aligned histories", "patternmash_network/versions.py",
+     "if np.any(~valid[:, :-1] & valid[:, 1:]):", "if False:"),
+    ("verifier ignores target padding", "patternmash_network/versions.py",
+     "if not np.array_equal(t_valid, expected_t <= last):", "if False:"),
+    # ---------------------------------------------------------------- per-version tensors, partitions, batches
+    ("padding slots unmasked (clamped rows leak in)", "patternmash_network/versions.py",
+     "x_mask = slot_valid[..., None] & slot_visible[..., None] & observed", "x_mask = observed"),
+    ("overlapping targets deduplicated across versions", "patternmash_network/versions.py",
+     "        return slots & self.stats.history_eligible[:, None]",
+     "        slots = slots.copy()\n        slots[1:, :-1] = False  # score each target day once\n"
+     "        return slots & self.stats.history_eligible[:, None]"),
     ("empty-history versions eligible", "patternmash_network/versions.py",
      "        return ~self.empty_history", "        return np.ones_like(self.empty_history)"),
     ("crossing blocks join a partition", "patternmash_network/versions.py",
@@ -116,15 +154,19 @@ def _pytest(copy: Path) -> subprocess.CompletedProcess:
     )
 
 
-def run(mutation: tuple[str, str, str, str]) -> tuple[str, bool, str]:
+def run(mutation: tuple[str, str, str | tuple[str, ...], str | tuple[str, ...]]) -> tuple[str, bool, str]:
     name, rel, old, new = mutation
+    olds = (old,) if isinstance(old, str) else old
+    news = (new,) if isinstance(new, str) else new
     with tempfile.TemporaryDirectory(prefix="mut-") as tmp:
         copy = _copy(tmp)
         target = copy / rel
         text = target.read_text()
-        if text.count(old) != 1:
-            return name, False, f"mutation anchor found {text.count(old)} times"
-        target.write_text(text.replace(old, new))
+        for anchor, replacement in zip(olds, news, strict=True):
+            if text.count(anchor) != 1:
+                return name, False, f"mutation anchor {anchor[:48]!r} found {text.count(anchor)} times"
+            text = text.replace(anchor, replacement)
+        target.write_text(text)
         result = _pytest(copy)
         killed = result.returncode != 0
         failing = [line for line in result.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))]

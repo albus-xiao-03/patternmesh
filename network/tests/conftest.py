@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import itertools
 import json
 import sys
 from pathlib import Path
@@ -24,11 +23,6 @@ from patternmash_network.synthetic import (  # noqa: E402
     write_generation,
 )
 from patternmash_network.versions import (  # noqa: E402
-    CONTEXT_PLACEMENTS,
-    FINAL_INTERVAL_POLICIES,
-    FIRST_ORIGINS,
-    ORIGIN_STEPS,
-    SchedulePolicy,
     VersionedTimeline,
     assign_partitions,
     plan_versions,
@@ -39,34 +33,16 @@ REPO_DIR = NETWORK_DIR.parent
 FIXTURE_SPEC = SyntheticSpec(days=160, signals=3, empty_day_indices=(10, 11, 50), seed=7, observe_probability=0.75)
 START = dt.date(2024, 1, 1)
 
-# The exact scheduling rule is UNCONFIRMED. Tests whose subject does not depend on
-# it use this one explicit candidate (the synthetic example's); planner tests run
-# every candidate against an independent reference.
-CANDIDATE = SchedulePolicy(
-    first_prediction_origin="day_1",
-    origin_step="daily",
-    context_placement="ending_at_cutoff",
-    incomplete_final_interval="drop",
-)
-ALL_POLICIES = [
-    SchedulePolicy(*combo)
-    for combo in itertools.product(FIRST_ORIGINS, ORIGIN_STEPS, CONTEXT_PLACEMENTS, FINAL_INTERVAL_POLICIES)
-]
-
-
-def policy_id(policy: SchedulePolicy) -> str:
-    return "/".join(policy.to_dict().values())
-
 
 def calendar(n: int, start: dt.date = START) -> tuple[dt.date, ...]:
     return tuple(start + dt.timedelta(days=i) for i in range(n))
 
 
-def make_timeline(values, mask, *, T, P, policy=CANDIDATE, splits=None, start=START, dtype=torch.float64):  # noqa: N803
+def make_timeline(values, mask, *, T, P, splits=None, start=START, dtype=torch.float64):  # noqa: N803
     """In-memory batch item (tensor boundary): no contract validation, so tests may poison storage."""
     values = torch.as_tensor(np.asarray(values), dtype=dtype)
     mask = torch.as_tensor(np.asarray(mask), dtype=torch.bool)
-    plan = plan_versions(calendar(values.shape[0], start), T=T, P=P, policy=policy)
+    plan = plan_versions(calendar(values.shape[0], start), T=T, P=P)
     assignment = None if splits is None else assign_partitions(plan, splits)
     return VersionedTimeline(values, mask, plan, assignment=assignment)
 

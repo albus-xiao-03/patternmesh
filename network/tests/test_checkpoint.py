@@ -10,7 +10,7 @@ import dataclasses
 import numpy as np
 import pytest
 import torch
-from conftest import CANDIDATE, FIXTURE_SPEC, small_run_config, write_payload
+from conftest import FIXTURE_SPEC, small_run_config, write_payload
 
 import patternmash_network.prediction as prediction_module
 from patternmash_network.checkpoint import (
@@ -24,7 +24,7 @@ from patternmash_network.dataset import load_dataset
 from patternmash_network.extract import extract_features
 from patternmash_network.synthetic import SyntheticSpec, synthetic_payload
 from patternmash_network.training import build_timeline, run_training
-from patternmash_network.versions import VersionBatch, plan_versions
+from patternmash_network.versions import SCHEDULE_RULE, VersionBatch, plan_versions, schedule_metadata
 
 
 @pytest.fixture
@@ -51,7 +51,7 @@ def test_checkpoint_contents(trained, synthetic_dataset):
     assert ckpt["dataset_identity"]["manifest_sha256"] == data.manifest_sha256
     assert ckpt["preprocessing"]["dataset_normalization"] == "none"
     policy = ckpt["version_policy"]
-    assert policy["schedule"] == CANDIDATE.to_dict() and policy["confirmed"] is False
+    assert policy == schedule_metadata(5, 2) and policy["confirmed"] is True and policy["rule"] == SCHEDULE_RULE
     assert policy["T"] == 5 and policy["P"] == 2 and "empty_history" in policy and "partition_boundary" in policy
     assert ckpt["execution"] == {"version_chunk_size": 64}
     assert ckpt["training"]["eval_interval"] == 1 and ckpt["splits"]["train"]["first_target_date"] == "2024-01-01"
@@ -84,7 +84,8 @@ def test_feature_only_export_reproduces_outputs_without_predictor(trained, tmp_p
     assert info["token_order"].startswith("time-major")
     assert info["semantics"].startswith("Version-context features")
     assert "not information available at each token's own timestamp" in info["semantics"]
-    assert info["version_policy"]["schedule"] == CANDIDATE.to_dict() and info["prediction_P"] == 2
+    assert info["version_policy"]["rule"] == SCHEDULE_RULE and info["prediction_P"] == 2
+    assert "placed chronologically from slot 0" in info["semantics"]
 
 
 def test_exports_are_never_overwritten(trained, tmp_path):
@@ -162,7 +163,7 @@ def test_extraction_reproduces_features_and_mappings_without_predictor(trained, 
     export_feature(trained, export_path)
     full = model_from_checkpoint(load_checkpoint(trained)).eval()
     data = load_dataset(synthetic_dataset)
-    timeline = build_timeline(data, full.config, CANDIDATE, None, torch.float32)
+    timeline = build_timeline(data, full.config, None, torch.float32)
     plan = timeline.plan
 
     def forbidden(*args, **kwargs):
@@ -194,7 +195,9 @@ def test_extraction_reproduces_features_and_mappings_without_predictor(trained, 
     assert rows[0]["cutoff_date"] == plan.cutoff_date(0).isoformat()
     assert rows[0]["prediction_origin_date"] == plan.origin_date(0).isoformat()
     assert manifest["version_plan"]["plan_fingerprint"] == plan.fingerprint()
-    assert manifest["version_policy"]["confirmed"] is False
+    assert manifest["version_policy"] == schedule_metadata(5, 2)
+    assert plan.V == 158 and plan.prediction_origin[0] == 2 and plan.target_rows[-1].tolist() == [159, -1]
+    assert rows[-1]["target_padding_slots"] == "1"  # the incomplete final interval is extracted too
 
     first = plan.origin_date(40)
     sub = extract_features(
@@ -214,8 +217,8 @@ def test_extraction_replans_new_timelines_with_the_recorded_policy(trained, tmp_
     spec = dataclasses.replace(FIXTURE_SPEC, days=45, seed=3, empty_day_indices=(10, 11))
     newer = write_payload(tmp_path / "newer", synthetic_payload(spec))
     manifest = extract_features(export_path=export_path, dataset_path=newer, output_dir=tmp_path / "out")
-    expected = plan_versions(load_dataset(newer).dates, T=5, P=2, policy=CANDIDATE)
-    assert manifest["version_plan"]["V_derived"] == expected.V == 43  # re-derived, not the training V (158)
+    expected = plan_versions(load_dataset(newer).dates, T=5, P=2)
+    assert manifest["version_plan"]["V_derived"] == expected.V == 45 - 2  # re-derived, not the training V (158)
     assert manifest["compatibility"]["same_dataset_generation_as_training"] is False
 
 
@@ -230,3 +233,36 @@ def test_superseded_window_loader_files_are_rejected_with_an_explanation(tmp_pat
         loader(path)
     message = str(info.value)
     assert "V=1" in message and "stride=1" in message and "not reinterpreted" in message and "Retrain" in message
+
+
+@pytest.mark.parametrize("fmt, loader", [
+    ("patternmash_network.checkpoint.v2", load_checkpoint),
+    ("patternmash_network.feature_export.v2", load_feature_export),
+])
+def test_candidate_schedule_files_are_rejected_with_an_explanation(tmp_path, fmt, loader):
+    path = tmp_path / "candidate.pt"
+    torch.save({"format": fmt, "version_policy": {"schedule": {"origin_step": "daily"}, "confirmed": False}}, path)
+    with pytest.raises(ValueError, match="superseded") as info:
+        loader(path)
+    message = str(info.value)
+    assert "unconfirmed candidate schedule" in message and "not reinterpreted" in message
+    assert "Retrain with the confirmed version rule" in message
+
+
+@pytest.mark.parametrize("kind", ["checkpoint", "export"])
+def test_files_recording_another_version_policy_are_rejected(trained, tmp_path, kind):
+    path = trained
+    if kind == "export":
+        path = tmp_path / "feature.pt"
+        export_feature(trained, path)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    load = load_checkpoint if kind == "checkpoint" else (lambda p: load_feature_export(p)[1])
+    cases = {
+        "different version schedule": dict(payload["version_policy"], rule="origins_1_to_D-P.daily"),
+        "disagree": dict(payload["version_policy"], P=3),
+    }
+    for i, (message, policy) in enumerate(cases.items()):
+        tampered = tmp_path / f"tampered-{kind}-{i}.pt"
+        torch.save(dict(payload, version_policy=policy), tampered)
+        with pytest.raises(ValueError, match=message):
+            load(tampered)

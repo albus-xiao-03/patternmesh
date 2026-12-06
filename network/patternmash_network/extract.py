@@ -1,17 +1,17 @@
 """Feature-only extraction over the logical version plan.
 
 Only ``ACHGateFeature`` is constructed and called; the predictor is never built.
-The version plan is re-derived on the given dataset with the export's recorded
-version-generation policy, so new dates or values are allowed while the
-feature schema stays compatible. Outputs (``B = 1`` timeline) are staged and
-atomically renamed:
+The version plan is re-derived on the given dataset with the confirmed rule
+(which the export must record, with the same T and P), so new dates or values
+are allowed while the feature schema stays compatible. Outputs (``B = 1``
+timeline) are staged and atomically renamed:
 
 * ``features.npy``          ``[1, V, N, C]`` tokens (``n = t*S + s``) or ``[1, V, S, T, C]``
 * ``input_mask.npy``        ``[1, V, S, T]`` M_X of each version (visible and observed)
 * ``token_mask.npy``        ``[1, V, N]``    M_X in token order
 * ``version_id.npy``        ``[1, V]``       stable plan IDs (never renumbered by filters)
 * ``prediction_origin.npy`` ``[1, V]``       row of each version's first predicted day
-* ``input_rows.npy``        ``[1, V, T]``    canonical row of every input slot (-1 = padding)
+* ``input_rows.npy``        ``[1, V, T]``    canonical row of every input slot (history left-aligned; -1 = padding)
 * ``input_visible.npy``     ``[1, V, T]``    slot visible at the version's cutoff
 * ``versions.csv``          per-version origin/cutoff dates, context/target date ranges, counts
 * ``signals.csv``           ordered signal mapping (contract feature columns)
@@ -50,17 +50,17 @@ from .dataset import FEATURE_COLUMNS, load_dataset, sha256_file
 from .layout import tokens_to_signal_time
 from .runconfig import resolve_device
 from .versions import (
-    SchedulePolicy,
     VersionBatch,
     VersionedTimeline,
     plan_versions,
+    schedule_metadata,
     to_model_tensors,
     version_rows,
 )
 
 __all__ = ["EXTRACTION_FORMAT", "extract_features"]
 
-EXTRACTION_FORMAT = "patternmash_network.extraction.v2"
+EXTRACTION_FORMAT = "patternmash_network.extraction.v3"
 _NUMPY_DTYPES = {torch.float32: np.float32, torch.float64: np.float64}
 
 
@@ -95,9 +95,14 @@ def extract_features(
 
     s, t, n, c = module.signal, module.d_model, module.n_tokens, module.latent_width
     dtype = module.conv.weight.dtype
-    version_policy = info["version_policy"]
-    policy = SchedulePolicy.from_dict(version_policy["schedule"])
-    plan = plan_versions(dataset.dates, T=t, P=int(version_policy["P"]), policy=policy)
+    prediction_p = int(info["version_policy"]["P"])  # load_feature_export verified the confirmed rule, T and P
+    version_policy = schedule_metadata(t, prediction_p)
+    plan = plan_versions(dataset.dates, T=t, P=prediction_p)
+    if plan.V == 0:
+        raise ValueError(
+            f"the timeline has D={plan.D} day(s) and P={plan.P}: the confirmed rule generates V = max(0, D - P) = 0 "
+            "versions, so there is nothing to extract"
+        )
     values, mask = to_model_tensors(dataset.observations, dataset.mask, dtype)
     timeline = VersionedTimeline(values, mask, plan, name=str(dataset.root))
     batch = VersionBatch([timeline])

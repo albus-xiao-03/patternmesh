@@ -108,14 +108,16 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
 
 **Versions and partitions** (`versions.py`, `splits.py`; full definition in
 [`VERSIONS.md`](VERSIONS.md))
-* One planner (`plan_versions`) derives every version from the calendar and the
-  four explicit scheduling choices; `verify_plan` re-checks every plan from
-  calendar ordinals; tensors are built per version from the plan
+* One planner (`plan_versions`) derives every version from the calendar and `P`
+  under the confirmed rule (origins `P..D-1` daily, `V = max(0, D - P)`,
+  left-aligned rolling history, padded final targets); `verify_plan` re-checks
+  every plan from calendar ordinals; tensors are built per version from the plan
   (`M_X = valid ∧ visible ∧ observed`, `M_Y` separately) and never broadcast.
 * Partitions are inclusive *target-date* ranges, chronological and disjoint
   (`assign_partitions`). A version belongs to a partition only when all its valid
-  target dates lie inside it; crossing blocks and versions outside every range
-  are counted and excluded.
+  target dates lie inside it (a padded final interval is judged by its valid
+  days); crossing blocks and versions outside every range are counted and
+  excluded.
 * Empty-history versions keep their IDs and are reported but are not eligible.
   Versions without an observed target simply contribute no scored entries.
   The canonical arrays are never altered.
@@ -129,17 +131,22 @@ y_hat = fc_combine_activation(einsum("bvspc,c->bvsp", U, P_combine) + B_combine)
   (e.g. data-dependent counts) are excluded so new data does not change it.
 * Preprocessing mode: `{dataset_normalization: <manifest value>, network_transform: "none",
   missing_values: "zero-filled storage + Boolean mask"}`.
-* Version policy (`T`, `P`, the four scheduling choices, `confirmed: false`),
+* Version policy (`schedule_metadata(T, P)`: the confirmed rule id, `confirmed:
+  true`, `T`, `P`, definitions and the accepted empty-history/partition policies),
   the training timeline's plan fingerprint and derived V (run metadata only),
   execution, training and split configuration, output-range report, metrics
   history and token order.
 * Inference (evaluate/extract) requires identical ordered feature identifiers,
   identical schema hash and identical preprocessing; matching S alone is not
   enough. A different date span or manifest hash is allowed and reported as the
-  new fingerprint; versions are then re-planned with the recorded policy.
-* Formats `checkpoint.v2` / `feature_export.v2`. The `v1` files of the superseded
-  window loader are rejected with an explanation (they fixed `V = 1` and used a
-  window stride) instead of being reinterpreted; retraining is required.
+  new fingerprint; versions are then re-planned under the confirmed rule
+  (`V = max(0, D - P)` for that timeline). Loading requires the recorded version
+  policy to be the confirmed rule with the network's `T` and `P`.
+* Formats `checkpoint.v3` / `feature_export.v3`. Older files are rejected with an
+  explanation instead of being reinterpreted, and retraining is required: `v1`
+  files came from the superseded window loader (fixed `V = 1`, window stride),
+  `v2` files were trained on versions from the unconfirmed candidate schedule
+  (other origins, right-aligned context, dropped final intervals).
 * Files contain plain Python containers and tensors only, are written atomically
   and are loaded with `torch.load(weights_only=True)`.
 
@@ -181,26 +188,37 @@ schedule. The integration replaced `windows.py` with the version planner and a
 `[B, V]` data layer, made `V` a derived quantity with no configuration key or
 stride, introduced execution chunking as a memory-only setting, rewrote training
 as one logical update with global-count normalisation, moved run configurations,
-checkpoints and exports to v2 (rejecting v1 clearly), and made extraction write
-`[B, V, N, C]` features with version identities and slot mappings.
+checkpoints and exports to new formats (rejecting v1 clearly), and made extraction
+write `[B, V, N, C]` features with version identities and slot mappings.
 
-The exact scheduling rule could not be recovered and remains **unconfirmed**
-(`VERSIONS.md` §5); its four choices are explicit configuration without defaults.
+The exact scheduling rule could not be recovered from the repository, so the
+integration first exposed the documented candidates as explicit configuration
+without defaults (`confirmed: false`). The user then confirmed the rule on
+2026-12-06 (`VERSIONS.md` §2): origins `P..D-1` one day apart (`V = max(0, D - P)`),
+left-aligned rolling history, retained and padded final intervals, overlapping
+targets never deduplicated. The planner now implements only that rule; the
+candidate machinery, the acknowledgement flag and `inspect-versions
+--compare-candidates` were removed, run configurations moved to `run_config.v3`
+(no `versions` section), checkpoints/exports to v3, extraction manifests to
+`extraction.v3`, and files from the candidate period (`v2`) are rejected.
 
 ## 4. Semantics of extracted features
 
 The centred convolution and unrestricted attention operate over a version's
 whole context, so an earlier token may depend on later measurements inside the
 same version's visible context — but never on anything after that version's
-cutoff (invisible and padded slots are masked). Extracted latent vectors are
+cutoff (padded slots are masked). Because histories are left-aligned, slot `t` is
+a position within the version's window, not a fixed calendar offset from the
+cutoff. Extracted latent vectors are
 therefore labelled **version-context features**: they are not information
 available at each token's own timestamp, and they are not corrected clinical
 values. Original measurements are never modified.
 
 ## 5. Known limitations
 
-* The version-scheduling rule is unconfirmed; results computed with a candidate
-  depend on that choice (every output records `confirmed: false`).
+* Overlapping versions score a calendar day once per version that predicts it
+  (by design: targets are never deduplicated), so aggregate counts exceed the
+  number of distinct target days by up to a factor `P`.
 * Raw-scale MSE is scale-dependent across signals with very different units;
   normalisation is deliberately deferred by the dataset contract.
 * Attention runs over `N = T*S` tokens per version. When SDPA uses PyTorch's

@@ -15,7 +15,7 @@ import json
 import numpy as np
 import pytest
 import torch
-from conftest import CANDIDATE, fixture_net, make_timeline, random_series, small_run_config
+from conftest import fixture_net, make_timeline, random_series, small_run_config
 
 from patternmash_network import PatternMashNetwork
 from patternmash_network.checkpoint import load_checkpoint
@@ -29,7 +29,7 @@ from patternmash_network.training import (
     run_training,
     train_update,
 )
-from patternmash_network.versions import VersionBatch
+from patternmash_network.versions import VersionBatch, schedule_metadata
 
 
 def _tensors(b=4, v=3, s=3, t=5, p=2, seed=0, y_mask=None):
@@ -318,25 +318,29 @@ def test_metrics_aggregate_sse_over_counts_not_chunk_means():
 def test_evaluate_matches_manual_per_version_errors(synthetic_dataset):
     data = load_dataset(synthetic_dataset)
     net = fixture_net()
-    timeline = build_timeline(data, net, CANDIDATE, None, torch.float64)
+    timeline = build_timeline(data, net, None, torch.float64)
     model = _model()
     result = evaluate(model, VersionBatch([timeline]), None, version_chunk_size=17)
     values, mask = data.observations, data.mask
+    D = len(values)  # noqa: N806
+    assert timeline.V == D - 2
     sse = np.zeros(3)
     count = np.zeros(3, dtype=np.int64)
     with torch.no_grad():
-        for v in range(timeline.V):
-            o = int(timeline.plan.prediction_origin[v])
-            rows = np.arange(o - 5, o)
-            ok = rows >= 0
+        for o in range(2, D):  # the confirmed rule, written out: origins P..D-1
+            rows = np.arange(max(0, o - 5), o)  # rolling history, left-aligned from slot 0
             x = np.zeros((3, 5))
             xm = np.zeros((3, 5), dtype=bool)
-            x[:, ok] = np.where(mask[rows[ok]], values[rows[ok]], 0.0).T
-            xm[:, ok] = mask[rows[ok]].T
+            x[:, : rows.size] = np.where(mask[rows], values[rows], 0.0).T
+            xm[:, : rows.size] = mask[rows].T
             if not xm.any():
                 continue  # empty-history versions are not scored
             y_hat = model(torch.from_numpy(x)[None, None], torch.from_numpy(xm)[None, None])[0, 0].numpy()
-            y, ym = values[o : o + 2].T, mask[o : o + 2].T
+            trows = np.arange(o, min(o + 2, D))  # the final interval is padded past the timeline end
+            y = np.zeros((3, 2))
+            ym = np.zeros((3, 2), dtype=bool)
+            y[:, : trows.size] = values[trows].T
+            ym[:, : trows.size] = mask[trows].T
             sse += np.where(ym, (y_hat - y) ** 2, 0.0).sum(axis=1)
             count += ym.sum(axis=1)
     np.testing.assert_array_equal(result.count, count)
@@ -354,10 +358,11 @@ def test_run_training_is_seeded_and_records_the_version_plan(synthetic_dataset, 
     for name in ("checkpoint_last.pt", "checkpoint_best.pt", "versions.csv", "version_plan.json", "metrics.jsonl"):
         assert (tmp_path / "a" / name).exists(), name
     plan = json.loads((tmp_path / "a" / "version_plan.json").read_text())
-    assert plan["V_derived"] == 158 and plan["version_policy"]["confirmed"] is False
+    assert plan["V_derived"] == 160 - 2 and plan["version_policy"] == schedule_metadata(5, 2)
+    assert plan["first_prediction_origin_date"] == "2024-01-03" and plan["last_prediction_origin_date"] == "2024-06-08"
     assert a["metrics_history"][-1]["versions_executed_per_update"] > 0
     ckpt = load_checkpoint(tmp_path / "a" / "checkpoint_last.pt")
-    assert ckpt["version_policy"]["schedule"] == CANDIDATE.to_dict()
+    assert ckpt["version_policy"] == schedule_metadata(5, 2) and ckpt["version_policy"]["confirmed"] is True
     assert ckpt["version_plan_run_metadata"]["V_derived_for_training_timeline"] == 158
     with pytest.raises(FileExistsError):
         run_training(config, tmp_path / "a", log=lambda m: None)
@@ -395,14 +400,11 @@ def test_resume_continues_from_checkpoint(synthetic_dataset, tmp_path):
     assert [h["epoch"] for h in summary["metrics_history"]] == [0, 1, 2, 3]
 
 
-def test_resume_rejects_a_different_schedule(synthetic_dataset, tmp_path):
-    from conftest import example_config_dict
-
-    from patternmash_network.runconfig import run_config_from_dict
-
+def test_resume_rejects_a_checkpoint_recorded_under_another_version_rule(synthetic_dataset, tmp_path):
     run_training(small_run_config(synthetic_dataset, epochs=1, max_steps=None), tmp_path / "r", log=lambda m: None)
-    data = example_config_dict()
-    data["dataset"]["path"] = str(synthetic_dataset)
-    data["versions"]["schedule"]["origin_step"] = "P_days"
+    payload = torch.load(tmp_path / "r" / "checkpoint_last.pt", map_location="cpu", weights_only=True)
+    payload["version_policy"] = dict(payload["version_policy"], rule="origins_1_to_D-P.daily.right_aligned")
+    torch.save(payload, tmp_path / "other_rule.pt")
+    second = small_run_config(synthetic_dataset, epochs=2, max_steps=None)
     with pytest.raises(ValueError, match="different version schedule"):
-        run_training(run_config_from_dict(data), tmp_path / "r", resume=tmp_path / "r" / "checkpoint_last.pt", log=lambda m: None)
+        run_training(second, tmp_path / "r", resume=tmp_path / "other_rule.pt", log=lambda m: None)

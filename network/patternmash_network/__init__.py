@@ -8,7 +8,9 @@ feature-only export and extraction.
 Inputs are logical forecast *versions* of each canonical timeline:
 ``X, M_X: [B, V, S, T]``, ``Y, M_Y: [B, V, S, P]``, ``Z: [B, V, N, C]``. ``V`` is
 derived by the single authoritative planner (:func:`plan_versions`) from the
-timeline and the prediction schedule; it is never configured.
+timeline under the confirmed scheduling rule (origins ``P .. D-1`` one day
+apart, left-aligned rolling history, padded final targets): ``V = max(0, D - P)``.
+It is never configured.
 """
 
 from ._version import __version__
@@ -25,14 +27,14 @@ from .resources import (
 )
 from .splits import DateRange, SplitSpec
 from .versions import (
-    CONFIRMED_SCHEDULE,
-    SchedulePolicy,
+    SCHEDULE_RULE,
     VersionBatch,
     VersionedTimeline,
     VersionPlan,
     assign_partitions,
     plan_summary,
     plan_versions,
+    schedule_metadata,
     verify_plan,
 )
 
@@ -40,14 +42,13 @@ __all__ = [
     "ACTIVATION_NAMES",
     "ACHGateFeature",
     "ACHGatePrediction",
-    "CONFIRMED_SCHEDULE",
     "DateRange",
     "FeatureConfig",
     "NamedActivation",
     "NetworkConfig",
     "PatternMashNetwork",
     "PredictionConfig",
-    "SchedulePolicy",
+    "SCHEDULE_RULE",
     "SplitSpec",
     "VersionBatch",
     "VersionPlan",
@@ -59,6 +60,7 @@ __all__ = [
     "expected_parameter_counts",
     "plan_summary",
     "plan_versions",
+    "schedule_metadata",
     "signal_time_to_tokens",
     "token_index",
     "tokens_to_signal_time",

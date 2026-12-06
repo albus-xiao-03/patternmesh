@@ -90,23 +90,25 @@ def _print_table(rows: list[dict[str, Any]], columns: Sequence[str]) -> None:
 
 
 def _print_plan(summary: dict[str, Any], *, counts_only: bool) -> None:
-    policy = summary["version_policy"]
-    print(f"version plan [{policy['status']}]: " + ", ".join(f"{k}={v}" for k, v in policy["schedule"].items()))
+    print(
+        "version plan [confirmed rule]: origins P..D-1 one day apart, history left-aligned from slot 0 "
+        "(rolling once longer than T), final interval retained with padded targets"
+    )
     print(
         f"  D={summary['D_days']} days, T={summary['T_context_slots']} context slots, "
-        f"P={summary['P_prediction_slots']} -> V={summary['V_derived']} versions "
-        "(derived from the timeline and prediction schedule; not configured)"
+        f"P={summary['P_prediction_slots']} -> V = max(0, D - P) = {summary['V_derived']} versions "
+        "(derived; not configured)"
     )
     vis = summary["visible_slots_per_version"]
     line = (
         f"  versions with context padding={summary['versions_with_context_padding']}, "
         f"with boundary-padded targets={summary['versions_with_boundary_padded_targets']}, "
-        f"visible slots per version {vis['min']}..{vis['max']}"
+        f"visible slots per version {_fmt(vis['min'])}..{_fmt(vis['max'])}"
     )
     if "empty_history_versions" in summary:
         line += f", empty-history versions={summary['empty_history_versions']} (retained, not scored)"
     print(line)
-    if not counts_only:
+    if not counts_only and summary["V_derived"] > 0:
         print(
             f"  prediction origins {summary['first_prediction_origin_date']}..{summary['last_prediction_origin_date']} "
             f"(cutoffs {summary['first_cutoff_date']}..{summary['last_cutoff_date']})"
@@ -189,7 +191,7 @@ def cmd_validate_data(args: argparse.Namespace) -> int:
         config = load_run_config(args.config)
         net = config.resolve_network(dataset.S)
         print(f"model: {net.describe()}")
-        timeline = build_timeline(dataset, net, config.schedule, config.splits, config.runtime.torch_dtype)
+        timeline = build_timeline(dataset, net, config.splits, config.runtime.torch_dtype)
         plan_report = plan_summary(timeline.plan, timeline.stats, timeline.assignment)
         report["network"] = net.to_dict()
         report["version_plan"] = plan_report
@@ -239,51 +241,6 @@ def cmd_validate_data(args: argparse.Namespace) -> int:
     return 0
 
 
-def _candidate_table(dataset: Any, T: int, P: int, splits: Any) -> list[dict[str, Any]]:  # noqa: N803
-    from .versions import (
-        CONTEXT_PLACEMENTS,
-        FINAL_INTERVAL_POLICIES,
-        FIRST_ORIGINS,
-        ORIGIN_STEPS,
-        SchedulePolicy,
-        assign_partitions,
-        plan_versions,
-        version_statistics,
-    )
-
-    table = []
-    for first in FIRST_ORIGINS:
-        for step in ORIGIN_STEPS:
-            for placement in CONTEXT_PLACEMENTS:
-                for final in FINAL_INTERVAL_POLICIES:
-                    policy = SchedulePolicy(first, step, placement, final)
-                    entry: dict[str, Any] = {
-                        "first_origin": first,
-                        "step": step,
-                        "context": placement,
-                        "final_interval": final,
-                    }
-                    try:
-                        plan = plan_versions(dataset.dates, T=T, P=P, policy=policy)
-                    except ValueError as exc:
-                        entry["V"] = None
-                        entry["error"] = str(exc)
-                        table.append(entry)
-                        continue
-                    stats = version_statistics(plan, dataset.mask)
-                    assignment = assign_partitions(plan, splits)
-                    entry["V"] = plan.V
-                    entry["empty_history"] = int(stats.empty_history.sum())
-                    entry["padded_target_versions"] = int((~plan.target_valid).any(axis=1).sum())
-                    for name in assignment.names:
-                        eligible = assignment.versions_in(name) & stats.history_eligible
-                        entry[f"{name}_eligible"] = int(eligible.sum())
-                        entry[f"{name}_targets"] = int(stats.target_observed[eligible].sum())
-                    entry["crossing"] = int((assignment.block == -2).sum())
-                    table.append(entry)
-    return table
-
-
 def cmd_inspect_versions(args: argparse.Namespace) -> int:
     from .dataset import load_dataset
     from .runconfig import load_run_config
@@ -293,7 +250,7 @@ def cmd_inspect_versions(args: argparse.Namespace) -> int:
     config = load_run_config(args.config)
     net = config.resolve_network(dataset.S)
     T, P = net.d_model, net.prediction.d_p  # noqa: N806
-    plan = plan_versions(dataset.dates, T=T, P=P, policy=config.schedule)
+    plan = plan_versions(dataset.dates, T=T, P=P)
     stats = version_statistics(plan, dataset.mask)
     assignment = assign_partitions(plan, config.splits)
     summary = plan_summary(plan, stats, assignment)
@@ -301,7 +258,7 @@ def cmd_inspect_versions(args: argparse.Namespace) -> int:
     print(f"dataset {dataset.root}: D={dataset.D} days, S={dataset.S} signals")
     _print_plan(summary, counts_only=args.counts_only)
     rows = version_rows(plan, stats, assignment)
-    if args.show:
+    if args.show and rows:
         shown = rows if len(rows) <= 2 * args.show else rows[: args.show] + rows[-args.show :]
         columns = [c for c in (_COUNT_COLUMNS if args.counts_only else rows[0]) if c in rows[0]]
         what = "all" if len(shown) == len(rows) else f"first and last {args.show} of {len(rows)}"
@@ -309,22 +266,6 @@ def cmd_inspect_versions(args: argparse.Namespace) -> int:
         _print_table(shown, columns)
     if args.csv:
         _write_rows_csv(args.csv, rows)
-    if args.compare_candidates:
-        table = _candidate_table(dataset, T, P, config.splits)
-        report["candidate_schedules"] = table
-        print(
-            f"candidate schedules (the scheduling rule is unconfirmed; T={T}, P={P}; counts only). "
-            "'train_eligible'/'train_targets' = versions/observed target cells scorable for training:"
-        )
-        columns = ["first_origin", "step", "context", "final_interval", "V", "empty_history", "padded_target_versions"]
-        columns += [f"{name}_{kind}" for name in assignment.names for kind in ("eligible", "targets")] + ["crossing"]
-        _print_table([e for e in table if e["V"] is not None], columns)
-        for entry in table:
-            if entry["V"] is None:
-                print(
-                    f"  not plannable: {entry['first_origin']}/{entry['step']}/{entry['context']}/"
-                    f"{entry['final_interval']}: {entry['error']}"
-                )
     _write_report(args.report, report)
     return 0
 
@@ -347,7 +288,7 @@ def cmd_smoke_test(args: argparse.Namespace) -> int:
     from .runconfig import load_run_config
     from .synthetic import write_synthetic_dataset
     from .training import build_timeline, evaluate_checkpoint, run_training
-    from .versions import VersionBatch, VersionedTimeline, plan_versions
+    from .versions import SCHEDULE_RULE, VersionBatch, VersionedTimeline, plan_versions
 
     config = load_run_config(args.config or DEFAULT_SMOKE_CONFIG)
     if config.synthetic_data is None:
@@ -366,8 +307,6 @@ def cmd_smoke_test(args: argparse.Namespace) -> int:
 
     print("EXPLICITLY SYNTHETIC smoke test: verifies implementation wiring and trainability only;")
     print("it says nothing about real-data generalisation or biomedical usefulness.")
-    if not config.schedule.confirmed:
-        print(f"version schedule [{config.schedule.describe()}] is {config.schedule.status}")
     started = time.time()
     try:
         dataset_dir = write_synthetic_dataset(workdir / "synthetic_dataset", config.synthetic_data)
@@ -391,19 +330,21 @@ def cmd_smoke_test(args: argparse.Namespace) -> int:
                 (actual["feature"], actual["predictor"], actual["total"]) == (160, 108, 268),
                 actual,
             )
-        timeline = build_timeline(dataset, net, config.schedule, config.splits, torch.float32)
+        timeline = build_timeline(dataset, net, config.splits, torch.float32)
         plan = timeline.plan
-        wider = plan_versions(dataset.dates, T=net.d_model + 7, P=net.P, policy=config.schedule)
+        wider = plan_versions(dataset.dates, T=net.d_model + 7, P=net.P)
         check(
-            "V is derived from the timeline and P (independent of T and of execution chunking)",
-            wider.V == plan.V and np.array_equal(wider.prediction_origin, plan.prediction_origin),
+            "V = max(0, D - P) is derived from the timeline and P (independent of T and of execution chunking)",
+            plan.V == max(0, plan.D - plan.P)
+            and wider.V == plan.V
+            and np.array_equal(wider.prediction_origin, plan.prediction_origin),
             {"V": plan.V, "D": plan.D, "P": plan.P},
         )
         short_dates = dataset.dates[:-20]
         short = VersionedTimeline(
             timeline.values[:-20],
             timeline.mask[:-20],
-            plan_versions(short_dates, T=net.d_model, P=net.P, policy=config.schedule),
+            plan_versions(short_dates, T=net.d_model, P=net.P),
         )
         batch = VersionBatch([timeline, short])
         tensors = batch.materialize(0, 3)
@@ -472,8 +413,7 @@ def cmd_smoke_test(args: argparse.Namespace) -> int:
         report = {
             "purpose": "EXPLICITLY SYNTHETIC smoke test (wiring/trainability only)",
             "config": str(Path(args.config or DEFAULT_SMOKE_CONFIG).resolve()),
-            "version_schedule": config.schedule.to_dict(),
-            "version_schedule_status": config.schedule.status,
+            "version_rule": SCHEDULE_RULE,
             "workdir": str(workdir),
             "checks": checks,
             "elapsed_seconds": round(time.time() - started, 2),
@@ -506,7 +446,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         f"training finished: epochs={summary['epochs_completed']} optimizer steps={summary['global_step']} "
         f"skipped empty updates={summary['skipped_empty_updates']} best={summary['best']}"
     )
-    print(f"  version plan: V={plan['V_derived']} [{plan['version_policy']['status']}]")
+    print(f"  version plan: V={plan['V_derived']} [confirmed rule {plan['version_policy']['rule']}]")
     for name, result in summary["final_evaluation"].items():
         agg = result["aggregate"]
         print(
@@ -566,7 +506,7 @@ def cmd_export_feature(args: argparse.Namespace) -> int:
         f"feature-only export written to {args.output}: ACHGateFeature with T={info['history_T']}, "
         f"S={info['signal_S']}, N={info['tokens_N']}, C={info['latent_C']}, P={info['prediction_P']}; "
         f"feature schema {info['feature_schema']['sha256'][:12]}; "
-        f"version schedule {info['version_policy']['status']}"
+        f"version rule {info['version_policy']['rule']}"
     )
     return 0
 
@@ -590,7 +530,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         f"features {manifest['features_shape']} ({manifest['layout']} layout), input/token masks, version ids, "
         "prediction origins, slot mappings, versions.csv, signals.csv, tokens.csv"
     )
-    print(f"version schedule: {manifest['version_policy']['status']}")
+    print(f"version rule: {manifest['version_policy']['rule']} (confirmed)")
     print(f"note: {manifest['semantics']}")
     return 0
 
@@ -709,14 +649,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("inspect-versions", help="show the derived logical version plan of a generation (read-only)")
     p.add_argument("--dataset", required=True, help="published generation directory")
-    p.add_argument("--config", required=True, help="run configuration (T, P, version schedule, partitions)")
+    p.add_argument("--config", required=True, help="run configuration (T = d_model, P = d_p, partitions)")
     p.add_argument("--show", type=_positive, help="print the first and last N versions (dates and counts, no values)")
     p.add_argument("--csv", help="write the per-version table (dates and counts) to this new CSV file")
-    p.add_argument(
-        "--compare-candidates",
-        action="store_true",
-        help="tabulate V and scorable counts under every candidate of the unconfirmed scheduling rule",
-    )
     p.add_argument("--counts-only", action="store_true", help=counts_help)
     p.add_argument("--report", help="write the JSON report to this new file")
     p.set_defaults(func=cmd_inspect_versions)

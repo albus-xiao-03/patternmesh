@@ -7,12 +7,15 @@ extraction (only `ACHGateFeature` is constructed).
 
 * Inputs are **logical forecast versions** of each canonical timeline:
   `X, M_X: [B,V,S,T]`, `Y, M_Y: [B,V,S,P]`, `Z: [B,V,N,C]`, `Y_hat: [B,V,S,P]`.
-  `V` is derived by one authoritative planner from the timeline and the
-  prediction schedule — it is not configured. See [`docs/VERSIONS.md`](docs/VERSIONS.md).
-* **Scheduling status: UNCONFIRMED.** The exact version-scheduling rule could not
-  be recovered; the four open choices are explicit, mandatory configuration
-  fields with no defaults, and every output records `confirmed: false`
-  (`docs/VERSIONS.md` §5).
+  `V` is derived by one authoritative planner from the timeline and `P = d_p` —
+  it is not configured. See [`docs/VERSIONS.md`](docs/VERSIONS.md).
+* **Confirmed scheduling rule** (user decision, 2026-12-06): prediction origins
+  `o = P, ..., D-1` one calendar day apart, so `V = max(0, D - P)`; each version's
+  history `[max(0, o - T), o)` is left-aligned from input slot 0 (padding after
+  it, rolling once longer than `T`); its targets `[o, o + P)` are padded and
+  masked past the timeline end. Overlapping versions are independent reveals and
+  overlapping targets are never deduplicated. Every output records the rule with
+  `confirmed: true`.
 * Read-only consumer of the dataset contract; never writes to, reorders,
   normalises or regenerates canonical data. Raw values throughout (normalisation
   is deferred by the contract): no hidden scaler, log transform, clipping or
@@ -40,7 +43,7 @@ network/
     checkpoint.py        checkpoints, feature-only exports, compatibility checks
     extract.py           feature-only extraction over the version plan
     synthetic.py         EXPLICITLY SYNTHETIC contract-compliant fixtures
-    runconfig.py         explicit JSON/TOML run configuration (run_config.v2)
+    runconfig.py         explicit JSON/TOML run configuration (run_config.v3)
     resources.py         parameter counts, attention cost estimates
     cli.py               command-line interface
   configs/
@@ -95,14 +98,13 @@ Terminal output never prints observation values; `--counts-only` also omits date
 
 ```bash
 .venv/bin/python -m patternmash_network inspect-versions --dataset DIR --config RUN.json \
-    [--show N] [--csv NEW.csv] [--compare-candidates] [--counts-only] [--report NEW.json]
+    [--show N] [--csv NEW.csv] [--counts-only] [--report NEW.json]
 ```
 
-Prints V, origin/cutoff date ranges, padding, visible-slot counts, empty-history
-versions and per-partition eligible versions/targets. `--show` prints the first
-and last N versions, `--csv` writes one row per version (dates and counts, never
-values), `--compare-candidates` tabulates V and scorable counts under all 24
-candidates of the unconfirmed scheduling rule.
+Prints `V = max(0, D - P)`, origin/cutoff date ranges, context and target
+padding, visible-slot counts, empty-history versions and per-partition eligible
+versions/targets. `--show` prints the first and last N versions, `--csv` writes
+one row per version (dates and counts, never values).
 
 ### `smoke-test` — EXPLICITLY SYNTHETIC end-to-end check
 
@@ -152,8 +154,9 @@ cutoff. Aggregates are total SSE ÷ total scored targets.
 ```
 
 The export holds the `ACHGateFeature` state and configuration, the ordered feature
-schema, preprocessing mode and the version-generation policy. Extraction
-re-plans versions on the given generation with that policy and writes (staged,
+schema, preprocessing mode and the recorded version policy (the confirmed rule
+with its `T` and `P`). Extraction re-plans versions on the given generation under
+that rule (`V = max(0, D - P)` for the new timeline) and writes (staged,
 then atomically renamed) `features.npy` `[1,V,N,C]` (or `[1,V,S,T,C]`),
 `input_mask.npy`, `token_mask.npy`, `version_id.npy`, `prediction_origin.npy`,
 `input_rows.npy`, `input_visible.npy`, `versions.csv`, `signals.csv`, `tokens.csv`
@@ -179,7 +182,7 @@ OUT="runs/real_data/$(basename "$GEN")"   # reports are never overwritten: use n
 # 2. validate and inspect versions (read-only; counts only on the terminal)
 .venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json --counts-only
 .venv/bin/python -m patternmash_network inspect-versions --dataset "$GEN" --config configs/real_data_dry_run.json \
-    --counts-only --compare-candidates --csv "$OUT/versions.csv"
+    --counts-only --csv "$OUT/versions.csv" --report "$OUT/inspect_versions.json"
 # 3. bounded dry run at T = 90 (no training)
 .venv/bin/python -m patternmash_network validate-data --dataset "$GEN" --config configs/real_data_dry_run.json \
     --counts-only --dry-run --max-versions 3 --version-chunk-size 1 --backward-check --report "$OUT/dry_run_T90.json"
@@ -192,7 +195,7 @@ OUT="runs/real_data/$(basename "$GEN")"   # reports are never overwritten: use n
 
 Reports derived from patient data stay under `runs/` (gitignored).
 
-## Run configuration (`patternmash_network.run_config.v2`)
+## Run configuration (`patternmash_network.run_config.v3`)
 
 Every run parameter is explicit — missing keys are errors, not defaults:
 
@@ -200,15 +203,18 @@ Every run parameter is explicit — missing keys are errors, not defaults:
 |---|---|
 | `dataset` | `path` (relative to the config file; `null` ⇒ pass `--dataset`) |
 | `model` | `signal` (int or `"infer"`), `d_model` (= T), `feature{k,f,conv_activation,d_k,d_v,h,atte_activation}`, `prediction{d_p,fc_channel_activation,fc_combine_activation}` |
-| `versions` | `schedule{first_prediction_origin, origin_step, context_placement, incomplete_final_interval}` (all mandatory), `acknowledge_unconfirmed_schedule` (must be `true` while the rule is unconfirmed). There is no V, stride or count key. |
 | `splits` | `train`, `validation`, `test`: `{first_target_date,last_target_date}` or `null`; chronological and disjoint |
 | `training` | `epochs` (one logical update each), `max_steps`, `eval_interval`, `grad_clip_norm`, `optimizer{name: adamw\|adam\|sgd, lr, weight_decay, betas, eps \| momentum}` |
 | `execution` | `version_chunk_size` (pairs per execution chunk; memory only; `null` = whole update) |
 | `runtime` | `device`, `dtype` (`float32`\|`float64`), `seed`, `deterministic` |
 | `synthetic_data` | optional, for synthetic runs only |
 
-`run_config.v1` files (window stride, batch sizes) and `checkpoint/feature_export.v1`
-files (superseded V=1 window loader) are rejected with an explanation.
+There is no `versions` section and no schedule, `V`, stride or count key: the
+confirmed rule is fixed, and such keys are rejected with an explanation. Superseded
+files are rejected with an explanation, never reinterpreted: `run_config.v1`
+(window stride, batch sizes), `run_config.v2` (selected an unconfirmed candidate
+schedule), `checkpoint/feature_export.v1` (V=1 window loader) and
+`checkpoint/feature_export.v2` (trained on candidate-schedule versions; retrain).
 Activations are registry names (`identity`, `relu`, `gelu`, `silu`, `leaky_relu`,
 `tanh`, `sigmoid`, `elu`, `softplus`) or `{"name": ..., "args": {...}}`; custom
 callables are rejected because they could couple batch/version items.
@@ -216,6 +222,6 @@ callables are rejected because they could couple batch/version items.
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q             # 566 tests, a few seconds on CPU
-.venv/bin/python tools/mutation_check.py  # 29 deliberate defects must each fail the suite
+.venv/bin/python -m pytest -q             # 237 tests, a few seconds on CPU
+.venv/bin/python tools/mutation_check.py  # 35 deliberate defects must each fail the suite
 ```

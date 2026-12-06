@@ -22,14 +22,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from conftest import CANDIDATE, REPO_DIR, example_config_dict
+from conftest import REPO_DIR, example_config_dict
 
 from patternmash_network.checkpoint import export_feature, load_checkpoint, model_from_checkpoint
 from patternmash_network.dataset import load_dataset
 from patternmash_network.extract import extract_features
 from patternmash_network.runconfig import run_config_from_dict
 from patternmash_network.training import build_timeline, evaluate_checkpoint, run_training
-from patternmash_network.versions import VersionBatch
+from patternmash_network.versions import SCHEDULE_RULE, VersionBatch
 
 SCRIPT = REPO_DIR / "baseline" / "reorganize.py"
 RAW_FIXTURES = REPO_DIR / "baseline" / "test_reorganize.py"
@@ -123,7 +123,7 @@ def test_prepared_data_trains_reloads_and_extracts(prepared):
 
     summary = run_training(config, work / "run", log=lambda m: None)
     plan = summary["version_plan"]
-    assert plan["V_derived"] == data.D - 2 == 78  # derived from D and P for this candidate schedule
+    assert plan["V_derived"] == data.D - 2 == 78  # V = max(0, D - P) under the confirmed rule (P = 2)
     assert plan["empty_history_versions"] >= 0 and plan["partitions"]["train"]["eligible_versions"] > 0
     history = summary["metrics_history"]
     assert summary["global_step"] == 30
@@ -143,7 +143,7 @@ def test_prepared_data_trains_reloads_and_extracts(prepared):
     features = np.load(work / "features" / "features.npy", allow_pickle=False)
     n_tokens = 7 * data.S
     assert features.shape == (1, 78, n_tokens, 6) and manifest["N_tokens"] == n_tokens
-    timeline = build_timeline(data, reloaded.config, CANDIDATE, None, torch.float32)
+    timeline = build_timeline(data, reloaded.config, None, torch.float32)
     tensors = VersionBatch([timeline]).materialize()
     with torch.no_grad():
         expected = reloaded.feature(tensors["x"], tensors["x_mask"]).numpy()
@@ -153,4 +153,4 @@ def test_prepared_data_trains_reloads_and_extracts(prepared):
     assert all(np.all(features[0, v] == 0.0) for v in hole_versions)  # empty contexts give exact zeros
     extraction = json.loads((work / "features" / "extraction_manifest.json").read_text())
     assert extraction["dataset_identity"]["manifest_sha256"] == data.manifest_sha256
-    assert extraction["version_policy"]["confirmed"] is False
+    assert extraction["version_policy"]["confirmed"] is True and extraction["version_policy"]["rule"] == SCHEDULE_RULE

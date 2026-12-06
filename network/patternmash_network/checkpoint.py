@@ -7,10 +7,12 @@ policy and the execution/training configuration. Feature-only exports hold the
 feature state plus enough configuration to build ``ACHGateFeature`` alone and to
 re-derive version plans; loading one never constructs the predictor.
 
-Format v1 files were produced by the superseded loader that fed one sliding
-window per batch item with a fixed ``V = 1`` axis. Their weights are
-architecture-compatible but were fitted to a different input construction, so
-they are rejected with an explanation instead of being silently reinterpreted.
+Older formats are rejected with an explanation instead of being silently
+reinterpreted: v1 files came from the superseded loader that fed one sliding
+window per batch item with a fixed ``V = 1`` axis, and v2 files were trained on
+versions built by an unconfirmed candidate schedule. Their weights are
+architecture-compatible but were fitted to a different input construction.
+Loading also requires the recorded version policy to be the confirmed rule.
 
 All files are written atomically and loaded with ``torch.load(weights_only=True)``.
 """
@@ -29,6 +31,7 @@ from .config import FeatureConfig, NetworkConfig
 from .dataset import PreparedDataset, sha256_file
 from .feature import ACHGateFeature
 from .model import PatternMashNetwork
+from .versions import check_schedule_metadata
 
 __all__ = [
     "CHECKPOINT_FORMAT",
@@ -45,20 +48,30 @@ __all__ = [
     "preprocessing_mode",
 ]
 
-CHECKPOINT_FORMAT = "patternmash_network.checkpoint.v2"
-FEATURE_EXPORT_FORMAT = "patternmash_network.feature_export.v2"
+CHECKPOINT_FORMAT = "patternmash_network.checkpoint.v3"
+FEATURE_EXPORT_FORMAT = "patternmash_network.feature_export.v3"
+_V1_REASON = "by the earlier loader that fed one sliding history window per batch item with a fixed V=1 axis"
+_V2_REASON = (
+    "from versions built by an unconfirmed candidate schedule (before the scheduling rule was confirmed: other "
+    "prediction origins, a right-aligned context and dropped final intervals)"
+)
 LEGACY_FORMATS = {
-    "patternmash_network.checkpoint.v1": "checkpoint",
-    "patternmash_network.feature_export.v1": "feature export",
+    "patternmash_network.checkpoint.v1": ("checkpoint", _V1_REASON),
+    "patternmash_network.feature_export.v1": ("feature export", _V1_REASON),
+    "patternmash_network.checkpoint.v2": ("checkpoint", _V2_REASON),
+    "patternmash_network.feature_export.v2": ("feature export", _V2_REASON),
 }
 TOKEN_ORDER = "time-major tokens: n = t*S + s (signal index varies fastest); inverse view Z.reshape(B,V,T,S,C).permute(0,1,3,2,4)"
 VERSION_CONTEXT_NOTE = (
-    "Version-context features: each version's latent vectors are computed only from the observations visible at "
-    "that version's cutoff (positions at or after its prediction origin are zero and masked, even when the source "
-    "holds them). Within a version the centred temporal convolution and unrestricted attention mix all visible "
+    "Version-context features: each version's latent vectors are computed only from the observations of its own "
+    "history window - the at most T calendar days before its prediction origin, placed chronologically from slot 0 "
+    "(remaining slots are zero and masked). Measurements dated at or after the origin never enter, even when the "
+    "source holds them. Within a version the centred temporal convolution and unrestricted attention mix all visible "
     "positions, so a token's latent vector may depend on observations dated after that token's own day (but before "
-    "the version's prediction origin). They are not information available at each token's own timestamp, and they "
-    "are latent features - not corrected clinical values. Original measurements are never modified."
+    "the version's prediction origin). Slot t is a position within the version's window, not a fixed calendar "
+    "offset: early versions (shorter history) start at slot 0 like later ones. They are not information available "
+    "at each token's own timestamp, and they are latent features - not corrected clinical values. Original "
+    "measurements are never modified."
 )
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
@@ -94,14 +107,14 @@ def _load(path: str | Path, expected_format: str, required: tuple[str, ...]) -> 
     payload = torch.load(Path(path), map_location="cpu", weights_only=True)
     found_format = payload.get("format") if isinstance(payload, dict) else None
     if found_format in LEGACY_FORMATS:
+        kind, reason = LEGACY_FORMATS[found_format]
         stride = (payload.get("window_spec") or {}).get("stride")
         raise ValueError(
-            f"{path} is a {LEGACY_FORMATS[found_format]} in the superseded format {found_format!r}: it was produced "
-            "by the earlier loader that fed one sliding history window per batch item with a fixed V=1 axis"
+            f"{path} is a {kind} in the superseded format {found_format!r}: it was produced {reason}"
             + (f" (stride={stride})" if stride is not None else "")
             + ". Its weights are architecture-compatible but were fitted to a different input construction, so they "
-            "are not reinterpreted and no equivalence of predictions is claimed. Retrain with the version planner "
-            f"to obtain a {expected_format!r} file."
+            "are not reinterpreted and no equivalence of predictions is claimed. Retrain with the confirmed version "
+            f"rule to obtain a {expected_format!r} file."
         )
     if not isinstance(payload, dict) or payload.get("format") != expected_format:
         found = payload.get("format") if isinstance(payload, dict) else type(payload).__name__
@@ -141,7 +154,10 @@ _EXPORT_KEYS = (
 
 
 def load_checkpoint(path: str | Path) -> dict[str, Any]:
-    return _load(path, CHECKPOINT_FORMAT, _CHECKPOINT_KEYS)
+    payload = _load(path, CHECKPOINT_FORMAT, _CHECKPOINT_KEYS)
+    net = NetworkConfig.from_dict(payload["network_config"])
+    check_schedule_metadata(payload["version_policy"], T=net.d_model, P=net.prediction.d_p, source=str(path))
+    return payload
 
 
 def model_from_checkpoint(payload: dict[str, Any], device: torch.device | str = "cpu") -> PatternMashNetwork:
@@ -205,9 +221,7 @@ def load_feature_export(
         raise ValueError(f"{path}: feature_config disagrees with network_config.feature")
     if net.d_model != payload["history_T"]:
         raise ValueError(f"{path}: history_T disagrees with network_config.d_model")
-    policy = payload["version_policy"]
-    if policy.get("T") != net.d_model or policy.get("P") != net.prediction.d_p:
-        raise ValueError(f"{path}: version_policy T/P disagree with the network configuration")
+    check_schedule_metadata(payload["version_policy"], T=net.d_model, P=net.prediction.d_p, source=str(path))
     module = ACHGateFeature(feature, net)
     module.load_state_dict(payload["feature_state_dict"], strict=True)
     module = module.to(device=torch.device(device), dtype=_DTYPES[payload["model_dtype"]])

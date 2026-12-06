@@ -11,7 +11,7 @@ import json
 import numpy as np
 import pytest
 import torch
-from conftest import CANDIDATE, FIXTURE_SPEC, edit_manifest, fixture_net, rehash, write_payload
+from conftest import FIXTURE_SPEC, edit_manifest, fixture_net, rehash, write_payload
 
 from patternmash_network.dataset import DatasetContractError, load_dataset
 from patternmash_network.synthetic import synthetic_payload
@@ -61,10 +61,10 @@ def test_genuine_zero_and_missing_values(tmp_path, payload):
     data = load_dataset(path)
     assert data.mask[20, 1] and data.observations[20, 1] == 0.0
     assert not data.mask[21, 2] and data.observations[21, 2] == 0.0
-    timeline = build_timeline(data, fixture_net(), CANDIDATE, None, torch.float32)
+    timeline = build_timeline(data, fixture_net(), None, torch.float32)
     v = int(np.nonzero(timeline.plan.prediction_origin == 22)[0][0])
     item = timeline.tensors([v])
-    # the context covers days 17..21 -> day 20 is slot 3, day 21 slot 4
+    # the (rolling) history covers days 17..21 from slot 0 -> day 20 is slot 3, day 21 slot 4
     assert item["x"][0, 1, 3] == 0.0 and bool(item["x_mask"][0, 1, 3])
     assert item["x"][0, 2, 4] == 0.0 and not bool(item["x_mask"][0, 2, 4])
 
@@ -313,19 +313,25 @@ def test_provenance_for_unobserved_cell_is_reported(synthetic_dataset):
 # --------------------------------------------------------------------------- versions/batches
 def test_version_tensor_and_batch_shapes(synthetic_dataset):
     data = load_dataset(synthetic_dataset)
-    timeline = build_timeline(data, fixture_net(), CANDIDATE, None, torch.float32)
+    timeline = build_timeline(data, fixture_net(), None, torch.float32)
     batch = VersionBatch([timeline]).materialize(0, 8)
     assert batch["x"].shape == (1, 8, 3, 5) and batch["x_mask"].shape == (1, 8, 3, 5)
     assert batch["y"].shape == (1, 8, 3, 2) and batch["y_mask"].shape == (1, 8, 3, 2)
     assert batch["x"].dtype == torch.float32 and batch["x_mask"].dtype == torch.bool
     assert batch["y_mask"].dtype == torch.bool
-    # The version with prediction origin o sees rows o-5..o-1 and predicts rows o, o+1.
-    v = 4
-    o = int(timeline.plan.prediction_origin[v])
-    assert o == 5
-    np.testing.assert_array_equal(batch["x"][0, v].numpy(), data.observations[o - 5 : o].T.astype(np.float32))
-    np.testing.assert_array_equal(batch["x_mask"][0, v].numpy(), data.mask[o - 5 : o].T)
-    np.testing.assert_array_equal(batch["y_mask"][0, v].numpy(), data.mask[o : o + 2].T)
+    # Version v has prediction origin o = v + P; it sees rows max(0, o-5)..o-1 placed from slot 0
+    # (zero-padded and masked after a shorter history) and predicts rows o, o+1.
+    for v in (0, 4):  # a left-aligned partial history and a rolling one
+        o = int(timeline.plan.prediction_origin[v])
+        assert o == v + 2
+        rows = np.arange(max(0, o - 5), o)
+        x = np.zeros((3, 5), dtype=np.float32)
+        x_mask = np.zeros((3, 5), dtype=bool)
+        x[:, : rows.size] = data.observations[rows].T
+        x_mask[:, : rows.size] = data.mask[rows].T
+        np.testing.assert_array_equal(batch["x"][0, v].numpy(), x)
+        np.testing.assert_array_equal(batch["x_mask"][0, v].numpy(), x_mask)
+        np.testing.assert_array_equal(batch["y_mask"][0, v].numpy(), data.mask[o : o + 2].T)
 
 
 def test_fixture_spec_matches_contract(tmp_path):

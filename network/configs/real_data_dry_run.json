@@ -1,6 +1,6 @@
 {
-  "format": "patternmash_network.run_config.v2",
-  "description": "Bounded real-data COMPATIBILITY DRY RUN and version-plan inspection only (validate-data --dry-run, inspect-versions). S is inferred from the generation's features.csv. T = d_model = 90 is the intended real context length; the remaining architecture values and the partitions are explicit, untuned wiring-check choices - no original settings were supplied and none are implied. versions.schedule is ONE explicit candidate of the still-UNCONFIRMED scheduling rule (acknowledged); V is derived from the timeline. The dry run never trains: the training section is required by the schema but unused. execution.version_chunk_size = 1 bounds memory only (N = 90 * S tokens per version).",
+  "format": "patternmash_network.run_config.v3",
+  "description": "Bounded real-data COMPATIBILITY DRY RUN and version-plan inspection only (validate-data --dry-run, inspect-versions). S is inferred from the generation's features.csv. T = d_model = 90 is the intended real context length; the remaining architecture values and the partitions are explicit, untuned wiring-check choices - no original settings were supplied and none are implied. Versions follow the confirmed rule (origins P..D-1 one day apart, left-aligned rolling history, padded final targets): V = max(0, D - P) is derived from the timeline. The dry run never trains: the training section is required by the schema (one logical update if used with train). execution.version_chunk_size = 1 bounds memory only (N = 90 * S tokens per version).",
   "dataset": {
     "path": null
   },
@@ -21,15 +21,6 @@
       "fc_channel_activation": "identity",
       "fc_combine_activation": "identity"
     }
-  },
-  "versions": {
-    "schedule": {
-      "first_prediction_origin": "day_1",
-      "origin_step": "daily",
-      "context_placement": "ending_at_cutoff",
-      "incomplete_final_interval": "drop"
-    },
-    "acknowledge_unconfirmed_schedule": true
   },
   "splits": {
     "train": {"first_target_date": "2023-01-01", "last_target_date": "2025-12-31"},

@@ -8,7 +8,7 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-from conftest import example_config_dict, fixture_net
+from conftest import NETWORK_DIR, example_config_dict, fixture_net
 from torch import nn
 
 from patternmash_network import (
@@ -26,6 +26,7 @@ from patternmash_network.activations import (
     resolve_activation,
 )
 from patternmash_network.runconfig import load_run_config, run_config_from_dict
+from patternmash_network.versions import SCHEDULE_RULE
 
 FEATURE = dict(k=3, f=4, conv_activation="gelu", d_k=2, d_v=3, h=2, atte_activation="gelu")
 PREDICTION = dict(d_p=2, fc_channel_activation="identity", fc_combine_activation="identity")
@@ -219,7 +220,7 @@ def test_signal_inference_and_validation():
 
 def test_toml_configs_are_supported(tmp_path):
     toml = """
-format = "patternmash_network.run_config.v2"
+format = "patternmash_network.run_config.v3"
 description = "toml example"
 [dataset]
 path = "data"
@@ -238,13 +239,6 @@ atte_activation = "gelu"
 d_p = 2
 fc_channel_activation = "identity"
 fc_combine_activation = "identity"
-[versions]
-acknowledge_unconfirmed_schedule = true
-[versions.schedule]
-first_prediction_origin = "day_P"
-origin_step = "P_days"
-context_placement = "ending_at_interval_end"
-incomplete_final_interval = "pad"
 [splits]
 train = {first_target_date = "2024-01-01", last_target_date = "2024-03-01"}
 validation = {first_target_date = "2024-03-02", last_target_date = "2024-04-01"}
@@ -273,51 +267,43 @@ deterministic = false
     assert config.dataset_path == (tmp_path / "data").resolve()
     assert config.resolve_network(3).feature.conv_activation.args == {"negative_slope": 0.1}
     assert config.training.optimizer.momentum == 0.9 and config.runtime.dtype == "float64"
-    assert config.schedule.origin_step == "P_days" and config.execution.version_chunk_size == 16
-    assert config.to_dict()["versions"]["schedule"]["incomplete_final_interval"] == "pad"
+    assert config.execution.version_chunk_size == 16
+    assert "versions" not in config.to_dict() and config.to_dict()["format"] == "patternmash_network.run_config.v3"
 
 
 # --------------------------------------------------------------------------- versions in run configs
+def test_shipped_configs_use_the_confirmed_rule_without_a_versions_section():
+    for name in ("synthetic_example.json", "real_data_dry_run.json"):
+        data = json.loads((NETWORK_DIR / "configs" / name).read_text())
+        assert data["format"] == "patternmash_network.run_config.v3" and "versions" not in data
+        assert "V = max(0, D - P)" in data["description"]
+        run_config_from_dict(data)
+
+
 def test_v1_window_configs_are_rejected_with_a_conversion_hint():
     data = example_config_dict()
     data["format"] = "patternmash_network.run_config.v1"
     with pytest.raises(ValueError, match="superseded window loader") as info:
         run_config_from_dict(data)
-    assert "versions" in str(info.value) and "version_chunk_size" in str(info.value)
+    assert "windows" in str(info.value) and "version_chunk_size" in str(info.value)
 
 
-def test_unconfirmed_schedule_requires_explicit_acknowledgement():
+def test_v2_candidate_schedule_configs_are_rejected_with_a_conversion_hint():
     data = example_config_dict()
-    data["versions"]["acknowledge_unconfirmed_schedule"] = False
-    with pytest.raises(ValueError, match="has not been confirmed"):
+    data["format"] = "patternmash_network.run_config.v2"
+    data["versions"] = {"acknowledge_unconfirmed_schedule": True, "schedule": {"origin_step": "daily"}}
+    with pytest.raises(ValueError, match="unconfirmed candidate version schedule") as info:
         run_config_from_dict(data)
-    data["versions"]["acknowledge_unconfirmed_schedule"] = "yes"
-    with pytest.raises(TypeError):
-        run_config_from_dict(data)
+    assert SCHEDULE_RULE in str(info.value) and "remove the 'versions' section" in str(info.value)
+
+
+@pytest.mark.parametrize("key", ["versions", "windows", "schedule", "stride", "V", "num_versions", "version_count"])
+def test_version_schedule_count_and_stride_are_not_configurable(key):
     data = example_config_dict()
-    del data["versions"]["acknowledge_unconfirmed_schedule"]
-    with pytest.raises(ValueError, match="acknowledge_unconfirmed_schedule"):
+    data[key] = {"origin_step": "P_days"} if key in ("versions", "windows", "schedule") else 3
+    with pytest.raises(ValueError, match="cannot be configured") as info:
         run_config_from_dict(data)
-
-
-@pytest.mark.parametrize("key", ["stride", "V", "num_versions"])
-def test_version_count_and_stride_are_not_configurable(key):
-    data = example_config_dict()
-    data["versions"]["schedule"][key] = 1
-    with pytest.raises(ValueError, match="derived from the timeline"):
-        run_config_from_dict(data)
-    data = example_config_dict()
-    data["versions"][key] = 3
-    with pytest.raises(ValueError, match="unknown"):
-        run_config_from_dict(data)
-
-
-def test_every_scheduling_choice_is_mandatory():
-    for key in ("first_prediction_origin", "origin_step", "context_placement", "incomplete_final_interval"):
-        data = example_config_dict()
-        del data["versions"]["schedule"][key]
-        with pytest.raises(ValueError, match="missing"):
-            run_config_from_dict(data)
+    assert "max(0, D - P)" in str(info.value)
 
 
 @pytest.mark.parametrize("key", ["batch_size", "eval_batch_size", "shuffle"])
