@@ -70,6 +70,7 @@ from patternmash_network.resources import (
 )
 from patternmash_network.runconfig import RunConfig, run_config_from_dict
 from patternmash_network.training import (
+    EvaluationResult,
     build_timeline,
     evaluate,
     seed_everything,
@@ -175,6 +176,23 @@ def _check_device(config: RunConfig) -> torch.device:
     if device.type == "cuda" and device.index is not None and device.index >= torch.cuda.device_count():
         raise TrainingError(f"{name!r} requested but only {torch.cuda.device_count()} CUDA device(s) are visible")
     return device
+
+
+@torch.no_grad()
+def evaluate_on_cpu_accumulator(
+    model: PatternMashNetwork, batch: VersionBatch, partition: str, chunk: int | None, device: torch.device
+) -> EvaluationResult:
+    """Library ``evaluate`` for MPS: the forward pass runs on ``device``; the float64 error sums
+    (unsupported by MPS) are accumulated on the CPU by the library's own ``EvaluationResult``."""
+    model.eval()
+    result = EvaluationResult(model.config.signal, model.config.prediction.d_p)
+    pairs = batch.pairs(partition, scored_only=True)
+    step = len(pairs) if chunk is None else max(1, int(chunk))
+    for start in range(0, len(pairs), step):
+        part = batch.gather_pairs(pairs[start : start + step], partition=partition)
+        y_hat = model(part["x"].to(device), part["x_mask"].to(device)).cpu()
+        result.update(y_hat, part["y"], part["valid"])
+    return result
 
 
 def describe_device(device: torch.device) -> str:
@@ -372,7 +390,10 @@ def train(
             progress.begin(f"eval {name}", len(pairs), chunk)
             if len(pairs) == 0:
                 continue
-            result = evaluate(model, batch, name, version_chunk_size=chunk, device=device)
+            if device.type == "mps":
+                result = evaluate_on_cpu_accumulator(model, batch, name, chunk, device)
+            else:
+                result = evaluate(model, batch, name, version_chunk_size=chunk, device=device)
             sse += float(result.sse.sum())
             count += int(result.count.sum())
         return None if count == 0 else sse / count  # total SSE / total valid targets
@@ -489,11 +510,14 @@ def train(
         if epoch > saved_epoch:
             save_checkpoint(epoch)
     except (torch.OutOfMemoryError, RuntimeError) as exc:
-        if "out of memory" not in str(exc).lower():
+        message = str(exc).lower()
+        if "out of memory" not in message and "invalid buffer size" not in message:
             raise
+        hint = (" With version_chunk_size=1 the attention of a single version does not fit this device; "
+                f"resume on the CPU: python train.py --resume {output_dir} --device cpu") if chunk == 1 else ""
         raise TrainingError(
             f"out of memory on {device} with version_chunk_size={chunk}: lower --version-chunk-size (the logical "
-            f"version count and objective are unchanged by chunking). Last saved checkpoint: {ckpt_path}"
+            f"version count and objective are unchanged by chunking).{hint} Last saved checkpoint: {ckpt_path}"
         ) from None
     finally:
         hook.remove()

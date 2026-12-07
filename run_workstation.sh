@@ -13,6 +13,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+if [ "$(uname -s)" = "Darwin" ]; then
+    echo "error: run_workstation.sh is for the CUDA workstation; Macs have no CUDA." >&2
+    echo "On this Mac run:  ./run_pipeline.sh            (Apple GPU, mps)" >&2
+    echo "             or:  ./run_pipeline.sh --device cpu" >&2
+    exit 2
+fi
+
 if command -v nvidia-smi >/dev/null 2>&1; then
     echo "GPUs:"
     nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader | sed 's/^/  /'
