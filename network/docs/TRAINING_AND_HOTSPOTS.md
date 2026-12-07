@@ -27,6 +27,10 @@ python3 -m venv .venv
 
 ### CUDA workstation
 
+One command for the whole pipeline on the GPU (Python 3.14, NVIDIA driver): `./run_workstation.sh`
+(= `./run_pipeline.sh --device cuda --version-chunk-size 1`, plus an `nvidia-smi` GPU listing; every
+`run_pipeline.sh` option is accepted, e.g. `--device cuda:1`, `--version-chunk-size 8`, `--epochs 60`).
+
 * Linux x86_64: the default PyPI `torch` wheel installed above already includes CUDA.
 * Windows: PyPI `torch` is CPU-only. Install the CUDA build first, matching your driver
   (pytorch.org "Get Started"), e.g. `.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu126`,
