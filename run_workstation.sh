@@ -8,7 +8,7 @@
 #   ./run_workstation.sh --skip-train --version-index 800
 #
 # All run_pipeline.sh options are accepted (see ./run_pipeline.sh --help); a later --device overrides cuda.
-# Requires Python 3.14 and an NVIDIA driver. A missing GPU is an error; nothing falls back to the CPU.
+# Requires Python 3.15 (override: --python-version X.Y) and an NVIDIA driver. A missing GPU is an error; nothing falls back to the CPU.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,4 +27,4 @@ else
     echo "warning: nvidia-smi not found - is the NVIDIA driver installed? (training will stop if CUDA is unavailable)" >&2
 fi
 
-exec "$ROOT/run_pipeline.sh" --device cuda --version-chunk-size 1 "$@"
+exec "$ROOT/run_pipeline.sh" --python-version 3.15 --device cuda --version-chunk-size 1 "$@"

@@ -25,8 +25,9 @@ Usage: ./run_pipeline.sh [options]
   --config FILE             training config (default: network/configs/train_real_T90.json)
   --data-dir DIR            raw input data (default: data)
   --dataset DIR             use this prepared dataset; skip preparation
-  --python EXE              Python 3.14 interpreter used to create .venv
-                            (default: python3.14, else python3 if it is 3.14)
+  --python-version X.Y      required Python version of .venv (default: 3.14, or $PATTERNMASH_PYTHON_VERSION)
+  --python EXE              interpreter used to create .venv
+                            (default: pythonX.Y, else python3 if it is X.Y)
   --skip-install            do not pip-install requirements
   --with-tests              run the test suite after installing
   --skip-train              do not train; plot + hotspot from the existing experiment
@@ -41,6 +42,7 @@ cd "$ROOT"
 DEVICE=""; EPOCHS=""; CHUNK=""; EXPERIMENT="exp_T90"; VERSION_INDEX="500"
 CONFIG="network/configs/train_real_T90.json"; DATA_DIR="data"; DATASET=""; PYTHON_BOOT=""
 SKIP_INSTALL=0; WITH_TESTS=0; SKIP_TRAIN=0; HEADLESS=0
+REQUIRED_PYTHON="${PATTERNMASH_PYTHON_VERSION:-3.14}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -53,6 +55,7 @@ while [ $# -gt 0 ]; do
         --data-dir) DATA_DIR="$2"; shift 2 ;;
         --dataset) DATASET="$2"; shift 2 ;;
         --python) PYTHON_BOOT="$2"; shift 2 ;;
+        --python-version) REQUIRED_PYTHON="$2"; shift 2 ;;
         --skip-install) SKIP_INSTALL=1; shift ;;
         --with-tests) WITH_TESTS=1; shift ;;
         --skip-train) SKIP_TRAIN=1; shift ;;
@@ -64,7 +67,10 @@ done
 
 step() { printf '\n==> %s\n' "$*"; }
 
-REQUIRED_PYTHON="3.14"
+case "$REQUIRED_PYTHON" in
+    3.[0-9]|3.[0-9][0-9]) ;;
+    *) echo "error: --python-version must look like 3.14 or 3.15, got '$REQUIRED_PYTHON'" >&2; exit 2 ;;
+esac
 python_version() { "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "unknown"; }
 is_required_python() { [ "$(python_version "$1")" = "$REQUIRED_PYTHON" ]; }
 die() { echo "error: $*" >&2; exit 2; }
@@ -81,19 +87,19 @@ EXP_DIR="outputs/experiments/$EXPERIMENT"
 step "1/6 Python environment (.venv)"
 if [ ! -x "$PY" ]; then
     if [ -z "$PYTHON_BOOT" ]; then
-        for candidate in python3.14 python3; do
+        for candidate in "python$REQUIRED_PYTHON" python3; do
             if command -v "$candidate" >/dev/null 2>&1 && is_required_python "$candidate"; then
                 PYTHON_BOOT="$candidate"; break
             fi
         done
-        [ -n "$PYTHON_BOOT" ] || die "Python $REQUIRED_PYTHON not found (python3.14 / python3); install it, e.g. 'brew install python@3.14', or pass --python /path/to/python3.14"
+        [ -n "$PYTHON_BOOT" ] || die "Python $REQUIRED_PYTHON not found (python$REQUIRED_PYTHON / python3); install it or pass --python /path/to/python$REQUIRED_PYTHON"
     fi
     command -v "$PYTHON_BOOT" >/dev/null 2>&1 || die "$PYTHON_BOOT not found"
     is_required_python "$PYTHON_BOOT" || die "$PYTHON_BOOT is Python $(python_version "$PYTHON_BOOT"), not $REQUIRED_PYTHON"
     echo "creating .venv with $PYTHON_BOOT ($(python_version "$PYTHON_BOOT"))"
     "$PYTHON_BOOT" -m venv .venv
 fi
-is_required_python "$PY" || die ".venv uses Python $(python_version "$PY"), not $REQUIRED_PYTHON. Rebuild it: rm -rf .venv && ./run_pipeline.sh"
+is_required_python "$PY" || die ".venv uses Python $(python_version "$PY"), not $REQUIRED_PYTHON. Rebuild it: rm -rf .venv, then run the script again"
 echo "python: $(python_version "$PY") (.venv)"
 if [ "$SKIP_INSTALL" -eq 0 ]; then
     "$PY" -m pip install --quiet --upgrade pip

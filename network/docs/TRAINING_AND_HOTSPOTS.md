@@ -27,7 +27,7 @@ python3 -m venv .venv
 
 ### CUDA workstation
 
-One command for the whole pipeline on the GPU (Python 3.14, NVIDIA driver): `./run_workstation.sh`
+One command for the whole pipeline on the GPU (Python 3.15 - override with `--python-version X.Y` - and an NVIDIA driver): `./run_workstation.sh`
 (= `./run_pipeline.sh --device cuda --version-chunk-size 1`, plus an `nvidia-smi` GPU listing; every
 `run_pipeline.sh` option is accepted, e.g. `--device cuda:1`, `--version-chunk-size 8`, `--epochs 60`).
 
