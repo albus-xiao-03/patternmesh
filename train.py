@@ -471,6 +471,7 @@ def train(
             initial_train, initial_val = evaluate_partition("train"), evaluate_partition("validation")
             rows.append(_row(0, 0, initial_train, initial_val, lr, elapsed(), train_targets, validation_targets, 0))
             _write_history(history_path, rows)
+            save_checkpoint(0)  # an interrupted run can always be resumed
             print(f"epoch 0 (initialisation) | train {_short(initial_train)} | val {_short(initial_val)}", flush=True)
 
         epochs, interval, max_steps = config.training.epochs, config.training.eval_interval, config.training.max_steps
@@ -500,11 +501,10 @@ def train(
             lr = optimizer.param_groups[0]["lr"]
             rows.append(_row(epoch, step, train_loss, val_loss, lr, elapsed(), count, validation_targets if evaluate_now else None, skipped))
             _write_history(history_path, rows)
-            if evaluate_now:
-                save_checkpoint(epoch)
+            save_checkpoint(epoch)  # every epoch (small model); validation only every eval_interval
             print(
                 f"epoch {epoch}/{epochs} | step {step} | train {_short(train_loss)} | val {_short(val_loss)} | "
-                f"lr {lr:.3g} | {elapsed():.1f}s | {device}" + (" | checkpoint saved" if evaluate_now else ""),
+                f"lr {lr:.3g} | {elapsed():.1f}s | {device} | checkpoint saved",
                 flush=True,
             )
         if epoch > saved_epoch:

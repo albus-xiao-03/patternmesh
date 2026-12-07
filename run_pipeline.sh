@@ -144,7 +144,10 @@ else
         "$PY" train.py --resume "$EXP_DIR" --headless ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
     else
         if [ -d "$EXP_DIR" ] && [ -n "$(ls -A "$EXP_DIR")" ]; then
-            die "$EXP_DIR exists without a checkpoint (stopped before the first save); choose --experiment NEW_NAME"
+            # An earlier run stopped before its first checkpoint: nothing trained to keep. Set it aside, never delete.
+            ASIDE="$EXP_DIR.incomplete-$(date +%Y%m%d-%H%M%S)"
+            mv "$EXP_DIR" "$ASIDE"
+            echo "note: $EXP_DIR had no checkpoint (an earlier run stopped early); moved it to $ASIDE and starting fresh"
         fi
         step "4/6 training -> $EXP_DIR"
         "$PY" train.py --config "$CONFIG" --dataset "$GEN" --output "$EXP_DIR" --headless ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
